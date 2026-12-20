@@ -8,6 +8,7 @@ import sys
 from PySide6.QtWidgets import QApplication
 
 from panelizer.ui.main_window import MainWindow
+from panelizer.ui.theme import apply_theme
 from version import VERSION
 
 
@@ -23,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Panelizer")
     app.setApplicationVersion(VERSION)
+    apply_theme(app)
 
     window = MainWindow()
     if args.smoke:

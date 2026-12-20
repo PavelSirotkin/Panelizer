@@ -14,11 +14,13 @@ from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
 
 from panelizer.gerber_io import FIDUCIAL_MARGIN_MM, GerberSource
 from panelizer.render import CellRenderer
 from panelizer.ui.main_window import MainWindow
+from panelizer.ui.theme import apply_theme
 from version import VERSION
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -219,6 +221,28 @@ def test_auto_fiducials_checkbox_and_excellon_export(qtbot: QtBot, tmp_path: Pat
     assert out_gbr.exists()
     assert out_gbr.with_suffix(".drl").exists()
     assert "panel_auto.drl" in win.hover_label.text()
+
+
+def test_theme_applies_cleanly_without_font_drift(qtbot: QtBot) -> None:
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    apply_theme(app)
+    size_first = app.font().pointSize()
+    apply_theme(app)
+    size_second = app.font().pointSize()
+    assert size_second == size_first
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.model.set_selected(0, 0, True)
+    assert win.load_gerber_into_selected(SAMPLE_SMALL) is True
+    win.fiducials_cb.setChecked(True)
+    win.resize(1120, 760)
+    win.show()
+    qtbot.waitExposed(win)
+    win.canvas.repaint()
+    pixmap = win.grab()
+    assert not pixmap.isNull()
 
 
 def test_main_smoke_exits_zero() -> None:

@@ -21,21 +21,30 @@ from panelizer.render import COPPER_COLOR, CellRenderer
 
 __all__ = ["PanelCanvas"]
 
-_BG_COLOR = QColor("#202328")
-_GRID_BG_COLOR = QColor("#2a2f36")
-_EMPTY_FILL = QColor("#2e343d")
-_EMPTY_BORDER = QColor("#4f5866")
-_OCCUPIED_BORDER = QColor("#738296")
-_SELECT_FILL = QColor(45, 136, 255, 72)
-_SELECT_BORDER = QColor("#4da3ff")
+_BG_COLOR = QColor("#13171d")
+_DOT_COLOR = QColor("#222a35")
+_GRID_BG_COLOR = QColor("#1b212a")
+_GRID_BORDER_COLOR = QColor("#364152")
+_EMPTY_FILL = QColor("#212832")
+_EMPTY_HOVER_FILL = QColor("#293240")
+_EMPTY_BORDER = QColor("#3b4656")
+_OCCUPIED_BORDER = QColor("#4d5b70")
+_SELECT_FILL = QColor(59, 130, 246, 58)
+_SELECT_BORDER = QColor("#3b82f6")
 _HOVER_BORDER = QColor("#f0c674")
-_BADGE_BG = QColor(15, 20, 26, 205)
+_BADGE_BG = QColor(15, 20, 28, 220)
+_BADGE_BORDER = QColor(74, 90, 112, 200)
 _BADGE_TEXT = QColor("#e6edf3")
-_EMPTY_TEXT = QColor("#7f8998")
+_EMPTY_TEXT = QColor("#6d7888")
+_DIM_TEXT = QColor("#7d8898")
+_HINT_BG = QColor(20, 25, 33, 210)
+_HINT_BORDER = QColor("#2d3643")
+_HINT_TEXT = QColor("#7c8798")
 
-_FIT_PADDING_PX = 24.0
+_FIT_PADDING_PX = 36.0
 _MIN_ZOOM = 0.05
 _MAX_ZOOM = 40.0
+_DOT_SPACING_PX = 24
 
 
 class PanelCanvas(QWidget):
@@ -145,14 +154,26 @@ class PanelCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), _BG_COLOR)
+        self._paint_dot_grid(painter)
 
         layout = self.model.compute_display_layout()
         panel_rect = self._world_to_screen_rect(
             layout, 0.0, 0.0, layout.panel_width_mm, layout.panel_height_mm
         )
-        painter.setPen(QPen(QColor("#3c444f"), 1.0))
+        frame_rect = panel_rect.adjusted(-6.0, -6.0, 6.0, 6.0)
+        # Мягкая тень под заготовкой
+        for spread, alpha in ((10.0, 18), (6.0, 26), (3.0, 34)):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, alpha))
+            painter.drawRoundedRect(
+                frame_rect.adjusted(-spread, -spread + 2.0, spread, spread + 4.0),
+                10.0,
+                10.0,
+            )
+
+        painter.setPen(QPen(_GRID_BORDER_COLOR, 1.0))
         painter.setBrush(_GRID_BG_COLOR)
-        painter.drawRect(panel_rect.adjusted(-4.0, -4.0, 4.0, 4.0))
+        painter.drawRoundedRect(frame_rect, 6.0, 6.0)
 
         for pl in layout.placements:
             self._paint_cell(painter, layout, pl)
@@ -160,27 +181,94 @@ class PanelCanvas(QWidget):
         if layout.fiducials:
             self._paint_fiducials(painter, layout)
 
+        if self.model.occupied_count > 0:
+            self._paint_dimensions(painter, layout, frame_rect)
+
+        if self.width() >= 380:
+            self._paint_hint(painter)
+
         painter.end()
 
+    def _paint_dot_grid(self, painter: QPainter) -> None:
+        pen = QPen(_DOT_COLOR, 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        w = self.width()
+        h = self.height()
+        step = _DOT_SPACING_PX
+        for y in range(step // 2, h, step):
+            for x in range(step // 2, w, step):
+                painter.drawPoint(x, y)
+
+    def _paint_dimensions(
+        self,
+        painter: QPainter,
+        layout: PanelLayout,
+        frame_rect: QRectF,
+    ) -> None:
+        font = QFont(self.font())
+        font.setPointSize(max(7, font.pointSize() - 1))
+        painter.setFont(font)
+        painter.setPen(_DIM_TEXT)
+        metrics = painter.fontMetrics()
+
+        w_label = f"{layout.panel_width_mm:.2f} мм"
+        tw = metrics.horizontalAdvance(w_label)
+        th = metrics.height()
+        if frame_rect.bottom() + th + 8.0 < self.height():
+            painter.drawText(
+                QRectF(frame_rect.center().x() - tw / 2.0, frame_rect.bottom() + 6.0, tw, th),
+                Qt.AlignmentFlag.AlignCenter,
+                w_label,
+            )
+
+        h_label = f"{layout.panel_height_mm:.2f} мм"
+        hw = metrics.horizontalAdvance(h_label)
+        if frame_rect.left() - hw - 10.0 > 2.0:
+            painter.save()
+            painter.translate(frame_rect.left() - 12.0, frame_rect.center().y())
+            painter.rotate(-90.0)
+            painter.drawText(
+                QRectF(-hw / 2.0, -th / 2.0, hw, th),
+                Qt.AlignmentFlag.AlignCenter,
+                h_label,
+            )
+            painter.restore()
+
+    def _paint_hint(self, painter: QPainter) -> None:
+        text = "ЛКМ: выбор  ·  Колесо: зум  ·  ПКМ: сдвиг"
+        font = QFont(self.font())
+        font.setPointSize(max(7, font.pointSize() - 1))
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        pw = metrics.horizontalAdvance(text) + 18.0
+        ph = metrics.height() + 8.0
+        rect = QRectF(self.width() - pw - 12.0, self.height() - ph - 10.0, pw, ph)
+        painter.setPen(QPen(_HINT_BORDER, 1.0))
+        painter.setBrush(_HINT_BG)
+        painter.drawRoundedRect(rect, 6.0, 6.0)
+        painter.setPen(_HINT_TEXT)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
     def _paint_fiducials(self, painter: QPainter, layout: PanelLayout) -> None:
-        radius_px = max(3.0, (FIDUCIAL_DIAMETER_MM / 2.0) * self._scale)
-        cross_px = radius_px + 3.0
+        radius_px = max(3.5, (FIDUCIAL_DIAMETER_MM / 2.0) * self._scale)
+        ring_px = radius_px + 2.5
+        cross_px = radius_px + 5.0
+        ring_pen = QPen(QColor(59, 130, 246, 175), 1.0)
         cross_pen = QPen(QColor("#e6edf3"), 1.0)
         for fx, fy in layout.fiducials:
             sx = self._pan.x() + fx * self._scale
             sy = self._pan.y() + (layout.panel_height_mm - fy) * self._scale
             center = QPointF(sx, sy)
+            painter.setPen(ring_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(center, ring_px, ring_px)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(COPPER_COLOR)
             painter.drawEllipse(center, radius_px, radius_px)
             painter.setPen(cross_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawLine(
-                QPointF(sx - cross_px, sy), QPointF(sx + cross_px, sy)
-            )
-            painter.drawLine(
-                QPointF(sx, sy - cross_px), QPointF(sx, sy + cross_px)
-            )
+            painter.drawLine(QPointF(sx - cross_px, sy), QPointF(sx + cross_px, sy))
+            painter.drawLine(QPointF(sx, sy - cross_px), QPointF(sx, sy + cross_px))
 
     def _paint_cell(self, painter: QPainter, layout: PanelLayout, pl: CellPlacement) -> None:
         cell_rect = self._world_to_screen_rect(
@@ -191,9 +279,9 @@ class PanelCanvas(QWidget):
         is_hovered = self._hovered == (pl.row, pl.col)
 
         if cell.source is None:
-            painter.setBrush(_EMPTY_FILL)
+            painter.setBrush(_EMPTY_HOVER_FILL if is_hovered else _EMPTY_FILL)
             painter.setPen(QPen(_EMPTY_BORDER, 1.0, Qt.PenStyle.DashLine))
-            painter.drawRect(cell_rect)
+            painter.drawRoundedRect(cell_rect, 4.0, 4.0)
             if cell_rect.width() >= 36.0 and cell_rect.height() >= 24.0:
                 font = QFont(self.font())
                 font.setPointSize(max(7, min(11, int(cell_rect.height() / 6))))
@@ -203,9 +291,9 @@ class PanelCanvas(QWidget):
                     cell_rect, Qt.AlignmentFlag.AlignCenter, f"{pl.row + 1},{pl.col + 1}"
                 )
         else:
-            painter.setBrush(QColor("#232930"))
+            painter.setBrush(QColor("#181e26"))
             painter.setPen(QPen(_OCCUPIED_BORDER, 1.0))
-            painter.drawRect(cell_rect)
+            painter.drawRoundedRect(cell_rect, 3.0, 3.0)
 
             content_rect = self._world_to_screen_rect(
                 layout,
@@ -234,23 +322,23 @@ class PanelCanvas(QWidget):
                 font.setBold(True)
                 painter.setFont(font)
                 metrics = painter.fontMetrics()
-                bw = metrics.horizontalAdvance(badge) + 10.0
+                bw = metrics.horizontalAdvance(badge) + 12.0
                 bh = metrics.height() + 4.0
-                brect = QRectF(cell_rect.left() + 4.0, cell_rect.top() + 4.0, bw, bh)
-                painter.setPen(Qt.PenStyle.NoPen)
+                brect = QRectF(cell_rect.left() + 5.0, cell_rect.top() + 5.0, bw, bh)
+                painter.setPen(QPen(_BADGE_BORDER, 1.0))
                 painter.setBrush(_BADGE_BG)
-                painter.drawRoundedRect(brect, 3.0, 3.0)
+                painter.drawRoundedRect(brect, 4.0, 4.0)
                 painter.setPen(_BADGE_TEXT)
                 painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge)
 
         if is_selected:
             painter.setBrush(_SELECT_FILL)
-            painter.setPen(QPen(_SELECT_BORDER, 2.5))
-            painter.drawRect(cell_rect)
+            painter.setPen(QPen(_SELECT_BORDER, 2.0))
+            painter.drawRoundedRect(cell_rect, 4.0, 4.0)
         elif is_hovered:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(_HOVER_BORDER, 1.5))
-            painter.drawRect(cell_rect)
+            painter.drawRoundedRect(cell_rect, 4.0, 4.0)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()

@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -63,8 +62,26 @@ def _load_app_icon() -> QIcon:
     return QIcon()
 
 
+def _make_card(title: str, parent: QWidget) -> tuple[QFrame, QVBoxLayout]:
+    card = QFrame(parent)
+    card.setObjectName("card")
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(12, 10, 12, 10)
+    layout.setSpacing(8)
+    header = QLabel(title.upper(), card)
+    header.setObjectName("cardTitle")
+    layout.addWidget(header)
+    return card, layout
+
+
+def _field_label(text: str, parent: QWidget) -> QLabel:
+    label = QLabel(text, parent)
+    label.setObjectName("fieldLabel")
+    return label
+
+
 class MainWindow(QMainWindow):
-    """Главное окно: рабочее поле -> строка состояния -> нижние кнопки управления."""
+    """Главное окно: рабочее поле -> строка состояния -> нижние карточки управления."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -76,44 +93,50 @@ class MainWindow(QMainWindow):
         icon = _load_app_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)
-        self.resize(980, 720)
+        self.resize(1120, 760)
 
         central = QWidget(self)
         root = QVBoxLayout(central)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
 
         # 1. Рабочее поле — прямоугольник.
         self.canvas = PanelCanvas(self.model, central)
         canvas_frame = QFrame(central)
-        canvas_frame.setFrameShape(QFrame.Shape.StyledPanel)
-        canvas_frame.setLineWidth(1)
+        canvas_frame.setObjectName("canvasFrame")
         frame_layout = QVBoxLayout(canvas_frame)
-        frame_layout.setContentsMargins(0, 0, 0, 0)
+        frame_layout.setContentsMargins(1, 1, 1, 1)
         frame_layout.addWidget(self.canvas)
         root.addWidget(canvas_frame, stretch=1)
 
         # 2. Строка состояния прямо под рабочим полем.
         status_frame = QFrame(central)
-        status_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        status_frame.setObjectName("statusBar")
         status_layout = QHBoxLayout(status_frame)
-        status_layout.setContentsMargins(10, 5, 10, 5)
-        status_layout.setSpacing(18)
+        status_layout.setContentsMargins(14, 7, 14, 7)
+        status_layout.setSpacing(14)
 
         self.size_label = QLabel(status_frame)
+        self.size_label.setObjectName("sizeValue")
+        divider = QFrame(status_frame)
+        divider.setObjectName("vDivider")
+        divider.setFrameShape(QFrame.Shape.VLine)
         self.counts_label = QLabel(status_frame)
+        self.counts_label.setObjectName("mutedStatus")
         self.hover_label = QLabel(status_frame)
+        self.hover_label.setObjectName("mutedStatus")
         self.hover_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
         status_layout.addWidget(self.size_label)
+        status_layout.addWidget(divider)
         status_layout.addWidget(self.counts_label)
         status_layout.addWidget(self.hover_label, stretch=1)
         root.addWidget(status_frame)
 
-        # 3. Нижняя область управления.
+        # 3. Нижняя область управления (карточки).
         controls = QHBoxLayout()
-        controls.setSpacing(8)
+        controls.setSpacing(10)
         controls.addWidget(self._build_panel_group(central))
         controls.addWidget(self._build_cells_group(central))
         controls.addWidget(self._build_transform_group(central))
@@ -131,84 +154,89 @@ class MainWindow(QMainWindow):
 
         self._refresh_status()
 
-    def _build_panel_group(self, parent: QWidget) -> QGroupBox:
-        group = QGroupBox("Панель", parent)
-        grid = QGridLayout(group)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(4)
+    def _build_panel_group(self, parent: QWidget) -> QFrame:
+        card, card_layout = _make_card("Панель", parent)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
 
-        self.rows_spin = QSpinBox(group)
+        self.rows_spin = QSpinBox(card)
         self.rows_spin.setRange(1, 50)
         self.rows_spin.setValue(self.model.rows)
 
-        self.cols_spin = QSpinBox(group)
+        self.cols_spin = QSpinBox(card)
         self.cols_spin.setRange(1, 50)
         self.cols_spin.setValue(self.model.cols)
 
-        self.gap_x_spin = QDoubleSpinBox(group)
+        self.gap_x_spin = QDoubleSpinBox(card)
         self.gap_x_spin.setRange(0.0, 200.0)
         self.gap_x_spin.setDecimals(2)
         self.gap_x_spin.setSingleStep(0.5)
         self.gap_x_spin.setValue(self.model.gap_x_mm)
         self.gap_x_spin.setSuffix(" мм")
 
-        self.gap_y_spin = QDoubleSpinBox(group)
+        self.gap_y_spin = QDoubleSpinBox(card)
         self.gap_y_spin.setRange(0.0, 200.0)
         self.gap_y_spin.setDecimals(2)
         self.gap_y_spin.setSingleStep(0.5)
         self.gap_y_spin.setValue(self.model.gap_y_mm)
         self.gap_y_spin.setSuffix(" мм")
 
-        grid.addWidget(QLabel("Строки:", group), 0, 0)
+        grid.addWidget(_field_label("Строки", card), 0, 0)
         grid.addWidget(self.rows_spin, 0, 1)
-        grid.addWidget(QLabel("Столбцы:", group), 1, 0)
+        grid.addWidget(_field_label("Столбцы", card), 1, 0)
         grid.addWidget(self.cols_spin, 1, 1)
-        grid.addWidget(QLabel("Зазор X:", group), 0, 2)
+        grid.addWidget(_field_label("Зазор X", card), 0, 2)
         grid.addWidget(self.gap_x_spin, 0, 3)
-        grid.addWidget(QLabel("Зазор Y:", group), 1, 2)
+        grid.addWidget(_field_label("Зазор Y", card), 1, 2)
         grid.addWidget(self.gap_y_spin, 1, 3)
+        card_layout.addLayout(grid)
 
         self.rows_spin.valueChanged.connect(self._on_grid_changed)
         self.cols_spin.valueChanged.connect(self._on_grid_changed)
         self.gap_x_spin.valueChanged.connect(self._on_gaps_changed)
         self.gap_y_spin.valueChanged.connect(self._on_gaps_changed)
-        return group
+        return card
 
-    def _build_cells_group(self, parent: QWidget) -> QGroupBox:
-        group = QGroupBox("Ячейки", parent)
-        grid = QGridLayout(group)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(4)
+    def _build_cells_group(self, parent: QWidget) -> QFrame:
+        card, card_layout = _make_card("Ячейки", parent)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
 
-        self.load_btn = QPushButton("Файл…", group)
-        self.clear_btn = QPushButton("Очистить", group)
-        self.select_all_btn = QPushButton("Выбрать все", group)
-        self.deselect_btn = QPushButton("Снять выбор", group)
-        self.fit_btn = QPushButton("Вписать", group)
+        self.load_btn = QPushButton("Файл…", card)
+        self.load_btn.setObjectName("secondaryAccent")
+        self.clear_btn = QPushButton("Очистить", card)
+        self.clear_btn.setObjectName("dangerButton")
+        self.select_all_btn = QPushButton("Выбрать все", card)
+        self.deselect_btn = QPushButton("Снять выбор", card)
+        self.fit_btn = QPushButton("Вписать", card)
+        self.fit_btn.setToolTip("Вписать всю сетку в рабочее поле")
 
         grid.addWidget(self.load_btn, 0, 0)
         grid.addWidget(self.clear_btn, 0, 1)
         grid.addWidget(self.select_all_btn, 1, 0)
         grid.addWidget(self.deselect_btn, 1, 1)
         grid.addWidget(self.fit_btn, 0, 2, 2, 1)
+        card_layout.addLayout(grid)
 
         self.load_btn.clicked.connect(self._on_load_file)
         self.clear_btn.clicked.connect(self._clear_selected)
         self.select_all_btn.clicked.connect(self._select_all)
         self.deselect_btn.clicked.connect(self._clear_selection)
         self.fit_btn.clicked.connect(self.canvas.fit_view)
-        return group
+        return card
 
-    def _build_transform_group(self, parent: QWidget) -> QGroupBox:
-        group = QGroupBox("Преобразования", parent)
-        grid = QGridLayout(group)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(4)
+    def _build_transform_group(self, parent: QWidget) -> QFrame:
+        card, card_layout = _make_card("Преобразования", parent)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
 
-        self.negative_cb = QCheckBox("Негатив", group)
-        self.mirror_cb = QCheckBox("Зеркально", group)
+        self.negative_cb = QCheckBox("Негатив", card)
+        self.mirror_cb = QCheckBox("Зеркально", card)
 
-        self.neg_margin_spin = QDoubleSpinBox(group)
+        self.neg_margin_spin = QDoubleSpinBox(card)
         self.neg_margin_spin.setRange(0.0, 50.0)
         self.neg_margin_spin.setDecimals(2)
         self.neg_margin_spin.setSingleStep(0.5)
@@ -219,42 +247,36 @@ class MainWindow(QMainWindow):
             "Дополнительная рамка тёмного фона вокруг негативной платы (в мм)"
         )
 
-        self.apply_btn = QPushButton("Применить к выбранным", group)
+        self.apply_btn = QPushButton("Применить к выбранным", card)
 
         grid.addWidget(self.negative_cb, 0, 0)
-        grid.addWidget(QLabel("Отступ:", group), 0, 1)
+        grid.addWidget(_field_label("Поле", card), 0, 1)
         grid.addWidget(self.neg_margin_spin, 0, 2)
         grid.addWidget(self.mirror_cb, 1, 0)
         grid.addWidget(self.apply_btn, 1, 1, 1, 2)
+        card_layout.addLayout(grid)
 
         self.negative_cb.toggled.connect(self.neg_margin_spin.setEnabled)
         self.apply_btn.clicked.connect(self._on_apply_transforms)
-        return group
+        return card
 
-    def _build_export_group(self, parent: QWidget) -> QWidget:
-        box = QWidget(parent)
-        layout = QVBoxLayout(box)
-        layout.setContentsMargins(0, 6, 0, 0)
-        self.export_btn = QPushButton("Создать панель", box)
-        self.export_btn.setMinimumHeight(46)
-        self.export_btn.setMinimumWidth(140)
-        font = self.export_btn.font()
-        font.setBold(True)
-        self.export_btn.setFont(font)
+    def _build_export_group(self, parent: QWidget) -> QFrame:
+        card, card_layout = _make_card("Экспорт", parent)
+        self.export_btn = QPushButton("Создать панель", card)
+        self.export_btn.setObjectName("primaryButton")
+        self.export_btn.setMinimumWidth(160)
         self.export_btn.clicked.connect(self._on_export_panel)
 
-        self.fiducials_cb = QCheckBox("Автореперы (Ø 0.5 мм)", box)
+        self.fiducials_cb = QCheckBox("Автореперы (Ø 0.5 мм)", card)
         self.fiducials_cb.setToolTip(
             "Добавить 4 опорных отверстия Ø 0.5 мм по углам панели "
             "и сохранить рядом Excellon-файл (.drl)"
         )
         self.fiducials_cb.toggled.connect(self._on_fiducials_changed)
 
-        layout.addStretch(1)
-        layout.addWidget(self.export_btn)
-        layout.addWidget(self.fiducials_cb)
-        layout.addStretch(1)
-        return box
+        card_layout.addWidget(self.export_btn)
+        card_layout.addWidget(self.fiducials_cb)
+        return card
 
     def _on_grid_changed(self) -> None:
         self.model.set_grid(self.rows_spin.value(), self.cols_spin.value())
@@ -423,7 +445,7 @@ class MainWindow(QMainWindow):
             self.size_label.setText("Размер панели: —")
 
         self.counts_label.setText(
-            f"Выбрано: {len(self.model.selected)} | "
+            f"Выбрано: {len(self.model.selected)}  ·  "
             f"Занято: {self.model.occupied_count} / {self.model.total_cells}"
         )
         self.export_btn.setEnabled(self.model.occupied_count > 0)
