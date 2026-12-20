@@ -10,7 +10,7 @@ from gerbonara import apertures as ap
 from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
 
-from panelizer.gerber_io import GerberSource
+from panelizer.gerber_io import FIDUCIAL_DIAMETER_MM, FIDUCIAL_MARGIN_MM, GerberSource
 from panelizer.model import DEFAULT_EMPTY_CELL_MM, CellState, PanelModel
 
 
@@ -202,3 +202,65 @@ class TestLayoutComputation:
         model = PanelModel()
         with pytest.raises(ValueError, match="пуста"):
             model.export_gerber()
+
+    def test_auto_fiducials_expand_panel_and_place_four_corners(self, tmp_path: Path) -> None:
+        model = PanelModel(rows=2, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
+        a = _make_source("a.gbr", 20.0, 10.0)
+        model.cells[(0, 0)] = CellState(source=a)
+        model.cells[(0, 1)] = CellState(source=a)
+
+        model.set_auto_fiducials(False)
+        plain = model.compute_export_layout()
+        assert plain.fiducials == ()
+        plain_gbr = tmp_path / "plain.gbr"
+        model.export_gerber(plain_gbr)
+        assert not plain_gbr.with_suffix(".drl").exists()
+
+        model.set_auto_fiducials(True)
+        exp = model.compute_export_layout()
+        assert exp.panel_width_mm == pytest.approx(plain.panel_width_mm + 2.0 * FIDUCIAL_MARGIN_MM)
+        assert exp.panel_height_mm == pytest.approx(
+            plain.panel_height_mm + 2.0 * FIDUCIAL_MARGIN_MM
+        )
+        r = FIDUCIAL_DIAMETER_MM / 2.0
+        expected_fids = (
+            (r, r),
+            (exp.panel_width_mm - r, r),
+            (r, exp.panel_height_mm - r),
+            (exp.panel_width_mm - r, exp.panel_height_mm - r),
+        )
+        assert len(exp.fiducials) == 4
+        for got, want in zip(exp.fiducials, expected_fids, strict=True):
+            assert got == pytest.approx(want)
+        # Содержимое и ячейки сдвинуты внутрь на FIDUCIAL_MARGIN_MM по X и Y
+        assert exp.placements[0].cell_x_mm == pytest.approx(
+            plain.placements[0].cell_x_mm + FIDUCIAL_MARGIN_MM
+        )
+        assert exp.placements[0].cell_y_mm == pytest.approx(
+            plain.placements[0].cell_y_mm + FIDUCIAL_MARGIN_MM
+        )
+        assert exp.placements[0].content_x_mm == pytest.approx(
+            plain.placements[0].content_x_mm + FIDUCIAL_MARGIN_MM
+        )
+        assert exp.placements[0].content_y_mm == pytest.approx(
+            plain.placements[0].content_y_mm + FIDUCIAL_MARGIN_MM
+        )
+
+        # Display layout тоже показывает 4 репера и сдвигает ячейки
+        disp = model.compute_display_layout()
+        assert len(disp.fiducials) == 4
+        assert disp.col_x_mm[0] == pytest.approx(FIDUCIAL_MARGIN_MM)
+
+        # Экспорт с включённым флагом создаёт .drl рядом с .gbr
+        fid_gbr = tmp_path / "with_fid.gbr"
+        model.export_gerber(fid_gbr)
+        assert fid_gbr.exists()
+        assert fid_gbr.with_suffix(".drl").exists()
+
+    def test_auto_fiducials_on_empty_export_layout_stays_zero(self) -> None:
+        model = PanelModel()
+        model.set_auto_fiducials(True)
+        exp = model.compute_export_layout()
+        assert exp.panel_width_mm == 0.0
+        assert exp.panel_height_mm == 0.0
+        assert exp.fiducials == ()

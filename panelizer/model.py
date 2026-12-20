@@ -7,7 +7,14 @@ from pathlib import Path
 
 from gerbonara import GerberFile
 
-from .gerber_io import GerberSource, export_panel_gerber, load_gerber_source
+from .gerber_io import (
+    FIDUCIAL_DIAMETER_MM,
+    FIDUCIAL_MARGIN_MM,
+    GerberSource,
+    export_panel_gerber,
+    load_gerber_source,
+    write_fiducials_excellon,
+)
 
 __all__ = [
     "DEFAULT_EMPTY_CELL_MM",
@@ -82,6 +89,50 @@ class PanelLayout:
     placements: tuple[CellPlacement, ...]
     panel_width_mm: float
     panel_height_mm: float
+    fiducials: tuple[tuple[float, float], ...] = ()
+
+
+def _apply_fiducials(layout: PanelLayout) -> PanelLayout:
+    if layout.panel_width_mm <= 0.0 or layout.panel_height_mm <= 0.0:
+        return layout
+    margin = FIDUCIAL_MARGIN_MM
+    total_w = layout.panel_width_mm + 2.0 * margin
+    total_h = layout.panel_height_mm + 2.0 * margin
+    r = FIDUCIAL_DIAMETER_MM / 2.0
+    fiducials = (
+        (r, r),
+        (total_w - r, r),
+        (r, total_h - r),
+        (total_w - r, total_h - r),
+    )
+    shifted = tuple(
+        CellPlacement(
+            row=pl.row,
+            col=pl.col,
+            cell=pl.cell,
+            cell_x_mm=pl.cell_x_mm + margin,
+            cell_y_mm=pl.cell_y_mm + margin,
+            cell_w_mm=pl.cell_w_mm,
+            cell_h_mm=pl.cell_h_mm,
+            content_x_mm=pl.content_x_mm + margin,
+            content_y_mm=pl.content_y_mm + margin,
+            content_w_mm=pl.content_w_mm,
+            content_h_mm=pl.content_h_mm,
+        )
+        for pl in layout.placements
+    )
+    return PanelLayout(
+        rows=layout.rows,
+        cols=layout.cols,
+        col_widths_mm=layout.col_widths_mm,
+        row_heights_mm=layout.row_heights_mm,
+        col_x_mm=tuple(x + margin for x in layout.col_x_mm),
+        row_y_mm=tuple(y + margin for y in layout.row_y_mm),
+        placements=shifted,
+        panel_width_mm=total_w,
+        panel_height_mm=total_h,
+        fiducials=fiducials,
+    )
 
 
 def _build_layout(
@@ -187,6 +238,7 @@ class PanelModel:
         self.cells: dict[tuple[int, int], CellState] = {}
         self.selected: set[tuple[int, int]] = set()
         self.source_cache: dict[Path, GerberSource] = {}
+        self.auto_fiducials: bool = False
 
     @property
     def total_cells(self) -> int:
@@ -219,6 +271,9 @@ class PanelModel:
             raise ValueError("зазор не может быть отрицательным")
         self.gap_x_mm = float(gap_x_mm)
         self.gap_y_mm = float(gap_y_mm)
+
+    def set_auto_fiducials(self, enabled: bool) -> None:
+        self.auto_fiducials = bool(enabled)
 
     def toggle_select(self, row: int, col: int) -> bool:
         self._check_bounds(row, col)
@@ -341,9 +396,10 @@ class PanelModel:
         col_widths = [w if w > 0.0 else fallback_w for w in col_max_raw]
         row_heights = [h if h > 0.0 else fallback_h for h in row_max_raw]
 
-        return _build_layout(
+        layout = _build_layout(
             rows, cols, col_widths, row_heights, self.gap_x_mm, self.gap_y_mm, self.cells
         )
+        return _apply_fiducials(layout) if self.auto_fiducials else layout
 
     def compute_display_layout(self) -> PanelLayout:
         """Раскладка для рабочего поля: видны и кликабельны все rows x cols ячеек."""
@@ -381,13 +437,24 @@ class PanelModel:
         col_widths = [w if w > 0.0 else fallback_w for w in col_max_raw]
         row_heights = [h if h > 0.0 else fallback_h for h in row_max_raw]
 
-        return _build_layout(
+        layout = _build_layout(
             rows, cols, col_widths, row_heights, self.gap_x_mm, self.gap_y_mm, self.cells
         )
+        return _apply_fiducials(layout) if self.auto_fiducials else layout
 
     def export_gerber(self, output_path: Path | str | None = None) -> GerberFile:
         """Экспортировать текущую панель в плоский RS-274X Gerber."""
         layout = self.compute_export_layout()
         if not layout.placements:
             raise ValueError("панель пуста: нечего сохранять")
-        return export_panel_gerber(layout.placements, output_path=output_path)
+        panel = export_panel_gerber(
+            layout.placements,
+            output_path=output_path,
+            fiducials=layout.fiducials,
+        )
+        if output_path is not None and self.auto_fiducials and layout.fiducials:
+            write_fiducials_excellon(
+                layout.fiducials,
+                Path(output_path).with_suffix(".drl"),
+            )
+        return panel

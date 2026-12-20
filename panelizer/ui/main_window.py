@@ -215,6 +215,9 @@ class MainWindow(QMainWindow):
         self.neg_margin_spin.setValue(0.0)
         self.neg_margin_spin.setSuffix(" мм")
         self.neg_margin_spin.setEnabled(False)
+        self.neg_margin_spin.setToolTip(
+            "Дополнительная рамка тёмного фона вокруг негативной платы (в мм)"
+        )
 
         self.apply_btn = QPushButton("Применить к выбранным", group)
 
@@ -239,8 +242,17 @@ class MainWindow(QMainWindow):
         font.setBold(True)
         self.export_btn.setFont(font)
         self.export_btn.clicked.connect(self._on_export_panel)
+
+        self.fiducials_cb = QCheckBox("Автореперы (Ø 0.5 мм)", box)
+        self.fiducials_cb.setToolTip(
+            "Добавить 4 опорных отверстия Ø 0.5 мм по углам панели "
+            "и сохранить рядом Excellon-файл (.drl)"
+        )
+        self.fiducials_cb.toggled.connect(self._on_fiducials_changed)
+
         layout.addStretch(1)
         layout.addWidget(self.export_btn)
+        layout.addWidget(self.fiducials_cb)
         layout.addStretch(1)
         return box
 
@@ -251,6 +263,11 @@ class MainWindow(QMainWindow):
 
     def _on_gaps_changed(self) -> None:
         self.model.set_gaps(self.gap_x_spin.value(), self.gap_y_spin.value())
+        self.canvas.fit_view()
+        self._refresh_status()
+
+    def _on_fiducials_changed(self, checked: bool) -> None:
+        self.model.set_auto_fiducials(checked)
         self.canvas.fit_view()
         self._refresh_status()
 
@@ -354,8 +371,11 @@ class MainWindow(QMainWindow):
             return False
 
         layout = self.model.compute_export_layout()
+        saved_names = out_path.name
+        if self.model.auto_fiducials:
+            saved_names = f"{out_path.name} + {out_path.with_suffix('.drl').name}"
         self.hover_label.setText(
-            f"Сохранено: {out_path.name} ({layout.panel_width_mm:.2f} × "
+            f"Сохранено: {saved_names} ({layout.panel_width_mm:.2f} × "
             f"{layout.panel_height_mm:.2f} мм)"
         )
         return True

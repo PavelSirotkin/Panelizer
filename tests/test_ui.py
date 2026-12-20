@@ -12,10 +12,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from gerbonara import GerberFile
 from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
 from pytestqt.qtbot import QtBot
 
-from panelizer.gerber_io import GerberSource
+from panelizer.gerber_io import FIDUCIAL_MARGIN_MM, GerberSource
 from panelizer.render import CellRenderer
 from panelizer.ui.main_window import MainWindow
 from version import VERSION
@@ -68,8 +69,11 @@ def test_grid_controls_and_cell_toggle_and_export(qtbot: QtBot, tmp_path: Path) 
     assert win.export_btn.isEnabled()
     assert "Занято: 1 / 6" in win.counts_label.text()
 
-    # Повторный клик снимает выделение с (0, 0)
-    qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=center)
+    # Повторный клик снимает выделение с (0, 0) (перечитываем rect после fit_view)
+    rect_after = win.canvas.cell_screen_rect(0, 0)
+    assert rect_after is not None
+    center_after = QPoint(int(rect_after.center().x()), int(rect_after.center().y()))
+    qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=center_after)
     assert (0, 0) not in win.model.selected
 
     # Выбираем (0, 1) и применяем негатив с отступом и зеркалом
@@ -142,6 +146,79 @@ def test_render_arc_region_with_none_sentinel() -> None:
     )
     assert not img_norm.isNull()
     assert not img_neg.isNull()
+
+
+def test_resize_keeps_grid_centered(qtbot: QtBot) -> None:
+    win = MainWindow()
+    qtbot.addWidget(win)
+    base_w = max(900, win.minimumSizeHint().width())
+    win.resize(base_w, 600)
+    win.show()
+    qtbot.waitExposed(win)
+
+    for w, h in ((base_w + 400, 900), (base_w, 600), (base_w + 250, 750)):
+        win.resize(w, h)
+        qtbot.wait(20)
+        rect = win.canvas.panel_screen_rect()
+        assert abs(rect.center().x() - win.canvas.width() / 2.0) <= 2.0
+        assert abs(rect.center().y() - win.canvas.height() / 2.0) <= 2.0
+
+    # При ручном зуме центр панели тоже следует за изменением размеров виджета.
+    canvas = win.canvas
+    center_pt = QPointF(canvas.width() / 2.0, canvas.height() / 2.0)
+    wheel = QWheelEvent(
+        center_pt,
+        center_pt,
+        QPoint(0, 0),
+        QPoint(0, 120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    canvas.wheelEvent(wheel)
+    assert canvas._user_adjusted_view is True
+    scale_before = canvas._scale
+    old_w = canvas.width()
+    old_h = canvas.height()
+
+    win.resize(base_w + 550, 950)
+    qtbot.wait(20)
+    assert canvas.width() != old_w
+    assert canvas.height() != old_h
+    assert canvas._scale == scale_before
+    rect_zoomed = canvas.panel_screen_rect()
+    assert abs(rect_zoomed.center().x() - canvas.width() / 2.0) <= 2.0
+    assert abs(rect_zoomed.center().y() - canvas.height() / 2.0) <= 2.0
+
+
+def test_auto_fiducials_checkbox_and_excellon_export(qtbot: QtBot, tmp_path: Path) -> None:
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 700)
+    win.show()
+    qtbot.waitExposed(win)
+
+    win.model.set_selected(0, 0, True)
+    assert win.load_gerber_into_selected(SAMPLE_SMALL) is True
+    base_layout = win.model.compute_export_layout()
+
+    win.fiducials_cb.setChecked(True)
+    assert win.model.auto_fiducials is True
+    fid_layout = win.model.compute_export_layout()
+    exp_w = base_layout.panel_width_mm + 2.0 * FIDUCIAL_MARGIN_MM
+    exp_h = base_layout.panel_height_mm + 2.0 * FIDUCIAL_MARGIN_MM
+    assert fid_layout.panel_width_mm == exp_w
+    assert fid_layout.panel_height_mm == exp_h
+    assert f"{exp_w:.2f} × {exp_h:.2f} мм" in win.size_label.text()
+
+    win.canvas.repaint()
+
+    out_gbr = tmp_path / "panel_auto.gbr"
+    assert win.export_panel_to_file(out_gbr) is True
+    assert out_gbr.exists()
+    assert out_gbr.with_suffix(".drl").exists()
+    assert "panel_auto.drl" in win.hover_label.text()
 
 
 def test_main_smoke_exits_zero() -> None:

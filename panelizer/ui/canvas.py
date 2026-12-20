@@ -15,8 +15,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from panelizer.gerber_io import FIDUCIAL_DIAMETER_MM
 from panelizer.model import CellPlacement, PanelLayout, PanelModel
-from panelizer.render import CellRenderer
+from panelizer.render import COPPER_COLOR, CellRenderer
 
 __all__ = ["PanelCanvas"]
 
@@ -53,7 +54,7 @@ class PanelCanvas(QWidget):
 
         self._scale = 1.0  # пикселей на 1 мм
         self._pan = QPointF(0.0, 0.0)
-        self._auto_fitted = False
+        self._user_adjusted_view = False
 
         self._drag_select_active = False
         self._drag_select_target = True
@@ -85,7 +86,7 @@ class PanelCanvas(QWidget):
         draw_w = layout.panel_width_mm * self._scale
         draw_h = layout.panel_height_mm * self._scale
         self._pan = QPointF((self.width() - draw_w) / 2.0, (self.height() - draw_h) / 2.0)
-        self._auto_fitted = True
+        self._user_adjusted_view = False
         self.update()
 
     def _world_to_screen_rect(
@@ -122,10 +123,22 @@ class PanelCanvas(QWidget):
                 )
         return None
 
+    def panel_screen_rect(self) -> QRectF:
+        """Вернуть прямоугольник всей панели в координатах виджета."""
+        layout = self.model.compute_display_layout()
+        return self._world_to_screen_rect(
+            layout, 0.0, 0.0, layout.panel_width_mm, layout.panel_height_mm
+        )
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        if not self._auto_fitted:
+        if not self._user_adjusted_view:
             self.fit_view()
+        elif event.oldSize().isValid():
+            dx = (event.size().width() - event.oldSize().width()) / 2.0
+            dy = (event.size().height() - event.oldSize().height()) / 2.0
+            self._pan += QPointF(dx, dy)
+            self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
@@ -144,7 +157,30 @@ class PanelCanvas(QWidget):
         for pl in layout.placements:
             self._paint_cell(painter, layout, pl)
 
+        if layout.fiducials:
+            self._paint_fiducials(painter, layout)
+
         painter.end()
+
+    def _paint_fiducials(self, painter: QPainter, layout: PanelLayout) -> None:
+        radius_px = max(3.0, (FIDUCIAL_DIAMETER_MM / 2.0) * self._scale)
+        cross_px = radius_px + 3.0
+        cross_pen = QPen(QColor("#e6edf3"), 1.0)
+        for fx, fy in layout.fiducials:
+            sx = self._pan.x() + fx * self._scale
+            sy = self._pan.y() + (layout.panel_height_mm - fy) * self._scale
+            center = QPointF(sx, sy)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(COPPER_COLOR)
+            painter.drawEllipse(center, radius_px, radius_px)
+            painter.setPen(cross_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawLine(
+                QPointF(sx - cross_px, sy), QPointF(sx + cross_px, sy)
+            )
+            painter.drawLine(
+                QPointF(sx, sy - cross_px), QPointF(sx, sy + cross_px)
+            )
 
     def _paint_cell(self, painter: QPainter, layout: PanelLayout, pl: CellPlacement) -> None:
         cell_rect = self._world_to_screen_rect(
@@ -244,6 +280,7 @@ class PanelCanvas(QWidget):
             delta = pos - self._pan_last
             self._pan_last = pos
             self._pan += delta
+            self._user_adjusted_view = True
             self.update()
             event.accept()
             return
@@ -305,7 +342,7 @@ class PanelCanvas(QWidget):
         ratio = new_scale / self._scale
         self._pan = cursor - (cursor - self._pan) * ratio
         self._scale = new_scale
-        self._auto_fitted = True
+        self._user_adjusted_view = True
         self.update()
         event.accept()
 

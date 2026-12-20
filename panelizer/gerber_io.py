@@ -7,7 +7,7 @@ import dataclasses
 import math
 import re
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,8 @@ from gerbonara.utils import MM
 
 __all__ = [
     "EXPORT_SETTINGS",
+    "FIDUCIAL_DIAMETER_MM",
+    "FIDUCIAL_MARGIN_MM",
     "GerberLoadError",
     "GerberSource",
     "export_panel_gerber",
@@ -28,9 +30,12 @@ __all__ = [
     "mirror_object_x",
     "read_gerber_text",
     "transform_cell_objects",
+    "write_fiducials_excellon",
 ]
 
 EXPORT_SETTINGS = FileSettings(unit=MM, number_format=(4, 6))
+FIDUCIAL_DIAMETER_MM = 0.5
+FIDUCIAL_MARGIN_MM = 3.0
 
 _FS_RE = re.compile(r"%FS([LT])([AI])X(\d)(\d)Y(\d)(\d)\*%")
 _MO_RE = re.compile(r"%MO(MM|IN)\*%")
@@ -543,6 +548,9 @@ def transform_cell_objects(
 def export_panel_gerber(
     placements: Iterable[Any],
     output_path: Path | str | None = None,
+    *,
+    fiducials: Sequence[tuple[float, float]] = (),
+    fiducial_diameter_mm: float = FIDUCIAL_DIAMETER_MM,
 ) -> GerberFile:
     """Собрать плоский RS-274X Gerber из размещённых ячеек и при необходимости сохранить."""
     all_objects: list[Any] = []
@@ -561,6 +569,19 @@ def export_panel_gerber(
             )
         )
 
+    if fiducials:
+        fid_aperture = ap.CircleAperture(diameter=fiducial_diameter_mm, unit=MM)
+        for fx, fy in fiducials:
+            all_objects.append(
+                go.Flash(
+                    x=float(fx),
+                    y=float(fy),
+                    aperture=copy.deepcopy(fid_aperture),
+                    polarity_dark=True,
+                    unit=MM,
+                )
+            )
+
     panel = GerberFile(objects=all_objects, import_settings=None)
     panel.dedup_apertures(EXPORT_SETTINGS)
 
@@ -573,3 +594,30 @@ def export_panel_gerber(
         dest.write_text("\n".join(fixed_lines) + "\n", encoding="utf-8")
 
     return panel
+
+
+def write_fiducials_excellon(
+    fiducials: Sequence[tuple[float, float]],
+    output_path: Path | str,
+    *,
+    diameter_mm: float = FIDUCIAL_DIAMETER_MM,
+) -> Path:
+    """Записать Excellon-файл реперных отверстий в мм с явными десятичными точками."""
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "M48",
+        ";Panelizer auto-fiducials",
+        "FMAT,2",
+        "METRIC,TZ",
+        "G90",
+        f"T01C{diameter_mm:.3f}",
+        "%",
+        "G05",
+        "T01",
+    ]
+    for fx, fy in fiducials:
+        lines.append(f"X{fx:.4f}Y{fy:.4f}")
+    lines.extend(["T00", "M30"])
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return dest

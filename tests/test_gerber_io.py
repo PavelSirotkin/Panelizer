@@ -8,20 +8,23 @@ import warnings
 from pathlib import Path
 
 import pytest
-from gerbonara import GerberFile
+from gerbonara import ExcellonFile, GerberFile
 from gerbonara import apertures as ap
 from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
 
 from panelizer.gerber_io import (
+    FIDUCIAL_DIAMETER_MM,
+    FIDUCIAL_MARGIN_MM,
     GerberLoadError,
     GerberSource,
     export_panel_gerber,
     load_gerber_source,
     mirror_object_x,
     transform_cell_objects,
+    write_fiducials_excellon,
 )
-from panelizer.model import CellPlacement, CellState
+from panelizer.model import CellPlacement, CellState, PanelModel
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLES = ROOT / "samples"
@@ -379,3 +382,66 @@ class TestTransforms:
                 offset_x_mm=0.0,
                 offset_y_mm=0.0,
             )
+
+
+class TestFiducialsExport:
+    def test_write_fiducials_excellon_readable_by_gerbonara(self, tmp_path: Path) -> None:
+        pts = [(0.25, 0.25), (49.75, 0.25), (0.25, 29.75), (49.75, 29.75)]
+        drl_path = tmp_path / "fids.drl"
+        write_fiducials_excellon(pts, drl_path)
+        assert drl_path.exists()
+
+        ex = ExcellonFile.open(str(drl_path))
+        assert len(ex.objects) == 4
+        coords = sorted((round(float(o.x), 4), round(float(o.y), 4)) for o in ex.objects)
+        assert coords == sorted(pts)
+        for obj in ex.objects:
+            assert float(obj.tool.diameter) == pytest.approx(FIDUCIAL_DIAMETER_MM, abs=1e-4)
+
+    def test_panel_with_fiducials_round_trip_and_alis_excellon(self, tmp_path: Path) -> None:
+        model = PanelModel(rows=1, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
+        model.set_auto_fiducials(True)
+        src = load_gerber_source(SAMPLES / "DipTrace" / "1 - Верхний.gbr")
+        model.cells[(0, 0)] = CellState(source=src)
+        model.cells[(0, 1)] = CellState(source=src)
+
+        layout = model.compute_export_layout()
+        expected_w = 2.0 * src.width_mm + 2.0 + 2.0 * FIDUCIAL_MARGIN_MM
+        expected_h = src.height_mm + 2.0 * FIDUCIAL_MARGIN_MM
+        assert layout.panel_width_mm == pytest.approx(expected_w, abs=1e-4)
+        assert layout.panel_height_mm == pytest.approx(expected_h, abs=1e-4)
+
+        gbr_path = tmp_path / "panel_fid.gbr"
+        drl_path = tmp_path / "panel_fid.drl"
+        model.export_gerber(gbr_path)
+        assert gbr_path.exists()
+        assert drl_path.exists()
+
+        gf = GerberFile.open(str(gbr_path))
+        bb = gf.bounding_box(unit=MM)
+        assert bb is not None
+        assert bb[0][0] == pytest.approx(0.0, abs=0.01)
+        assert bb[0][1] == pytest.approx(0.0, abs=0.01)
+        assert bb[1][0] == pytest.approx(expected_w, abs=0.01)
+        assert bb[1][1] == pytest.approx(expected_h, abs=0.01)
+
+        if ALIS_PC.exists():
+            if str(ALIS_PC) not in sys.path:
+                sys.path.insert(0, str(ALIS_PC))
+            from alis.gerber import load_excellon, load_gerber
+
+            alis_gbr = load_gerber(gbr_path)
+            assert alis_gbr.ok, alis_gbr.diagnostics.errors
+            candidates = load_excellon(drl_path, board_bbox=alis_gbr.bbox)
+            assert candidates.unambiguous is True
+            cand = candidates.suggestion()
+            assert cand is not None
+            assert cand.fits_board is True
+            assert len(cand.drill) == 4
+            got_pts = sorted((h.center[0] / 1e6, h.center[1] / 1e6) for h in cand.drill.holes)
+            exp_pts = sorted(layout.fiducials)
+            for (gx, gy), (ex_x, ex_y) in zip(got_pts, exp_pts, strict=True):
+                assert gx == pytest.approx(ex_x, abs=0.005)
+                assert gy == pytest.approx(ex_y, abs=0.005)
+            for h in cand.drill.holes:
+                assert h.diameter / 1e6 == pytest.approx(FIDUCIAL_DIAMETER_MM, abs=0.005)
