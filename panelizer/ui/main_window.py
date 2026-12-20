@@ -340,6 +340,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка загрузки Gerber", str(exc))
             return False
 
+        self.model.clear_selection()
         self.canvas.fit_view()
         self._refresh_status()
         if source.warnings:

@@ -58,32 +58,37 @@ def test_grid_controls_and_cell_toggle_and_export(qtbot: QtBot, tmp_path: Path) 
     assert win.model.gap_x_mm == 3.0
     assert win.model.gap_y_mm == 4.0
 
-    # Клик ЛКМ по ячейке (0, 0) переключает выделение без Ctrl
+    # Клик ЛКМ по ячейке (0, 0) переключает выделение без Ctrl (вкл/выкл)
     rect = win.canvas.cell_screen_rect(0, 0)
     assert rect is not None
     center = QPoint(int(rect.center().x()), int(rect.center().y()))
     qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=center)
     assert (0, 0) in win.model.selected
     assert "Выбрано: 1" in win.counts_label.text()
+    qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=center)
+    assert (0, 0) not in win.model.selected
+    qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=center)
+    assert (0, 0) in win.model.selected
 
-    # Загружаем файл в (0, 0)
+    # Загружаем файл в (0, 0) — выделение должно автоматически сняться
     assert win.load_gerber_into_selected(SAMPLE_SMALL) is True
     assert win.export_btn.isEnabled()
     assert "Занято: 1 / 6" in win.counts_label.text()
+    assert win.model.selected == set()
+    assert "Выбрано: 0" in win.counts_label.text()
 
-    # Повторный клик снимает выделение с (0, 0) (перечитываем rect после fit_view)
-    rect_after = win.canvas.cell_screen_rect(0, 0)
-    assert rect_after is not None
-    center_after = QPoint(int(rect_after.center().x()), int(rect_after.center().y()))
-    qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=center_after)
-    assert (0, 0) not in win.model.selected
-
-    # Выбираем (0, 1) и применяем негатив с отступом и зеркалом
+    # Выбираем (0, 1), загружаем файл (выделение снимается), снова выбираем и применяем флаги
     rect2 = win.canvas.cell_screen_rect(0, 1)
     assert rect2 is not None
     c2 = QPoint(int(rect2.center().x()), int(rect2.center().y()))
     qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=c2)
     assert win.load_gerber_into_selected(SAMPLE_MACRO) is True
+    assert win.model.selected == set()
+
+    rect2_after = win.canvas.cell_screen_rect(0, 1)
+    assert rect2_after is not None
+    c2_after = QPoint(int(rect2_after.center().x()), int(rect2_after.center().y()))
+    qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=c2_after)
 
     win.negative_cb.setChecked(True)
     assert win.neg_margin_spin.isEnabled()
