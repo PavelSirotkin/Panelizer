@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,10 +11,16 @@ from gerbonara import GerberFile
 from .gerber_io import (
     FIDUCIAL_DIAMETER_MM,
     FIDUCIAL_MARGIN_MM,
+    DrillHole,
+    DrillSlot,
+    DrillSource,
     GerberSource,
+    detect_file_kind,
     export_panel_gerber,
+    load_excellon_source,
     load_gerber_source,
-    write_fiducials_excellon,
+    transform_cell_drill,
+    write_panel_excellon,
 )
 
 __all__ = [
@@ -32,27 +39,32 @@ class CellState:
     """Содержимое и флаги преобразования одной ячейки сетки."""
 
     source: GerberSource | None = None
+    drill: DrillSource | None = None
     negative: bool = False
     negative_margin_mm: float = 0.0
     mirror_x: bool = False
 
     @property
     def is_empty(self) -> bool:
-        return self.source is None
+        return self.source is None and self.drill is None
 
     @property
     def effective_width_mm(self) -> float:
-        if self.source is None:
-            return 0.0
-        extra = 2.0 * self.negative_margin_mm if self.negative else 0.0
-        return self.source.width_mm + extra
+        if self.source is not None:
+            extra = 2.0 * self.negative_margin_mm if self.negative else 0.0
+            return self.source.width_mm + extra
+        if self.drill is not None:
+            return self.drill.width_mm
+        return 0.0
 
     @property
     def effective_height_mm(self) -> float:
-        if self.source is None:
-            return 0.0
-        extra = 2.0 * self.negative_margin_mm if self.negative else 0.0
-        return self.source.height_mm + extra
+        if self.source is not None:
+            extra = 2.0 * self.negative_margin_mm if self.negative else 0.0
+            return self.source.height_mm + extra
+        if self.drill is not None:
+            return self.drill.height_mm
+        return 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,7 +250,13 @@ class PanelModel:
         self.cells: dict[tuple[int, int], CellState] = {}
         self.selected: set[tuple[int, int]] = set()
         self.source_cache: dict[Path, GerberSource] = {}
+        self.drill_cache: dict[Path, DrillSource] = {}
         self.auto_fiducials: bool = False
+        self.export_drill: bool = False
+
+    @property
+    def has_drill(self) -> bool:
+        return any(cell.drill is not None for cell in self.cells.values())
 
     @property
     def total_cells(self) -> int:
@@ -275,6 +293,9 @@ class PanelModel:
     def set_auto_fiducials(self, enabled: bool) -> None:
         self.auto_fiducials = bool(enabled)
 
+    def set_export_drill(self, enabled: bool) -> None:
+        self.export_drill = bool(enabled)
+
     def toggle_select(self, row: int, col: int) -> bool:
         self._check_bounds(row, col)
         pos = (row, col)
@@ -308,11 +329,54 @@ class PanelModel:
         self.source_cache[resolved] = source
         return source
 
-    def load_file_to_selected(self, path: Path | str) -> GerberSource:
-        """Загрузить Gerber-файл и разместить во всех выбранных ячейках."""
+    def load_drill_source(
+        self,
+        path: Path | str,
+        *,
+        reference_bbox_mm: tuple[float, float, float, float] | None = None,
+    ) -> DrillSource:
+        """Загрузить Excellon-файл с кэшированием по абсолютному пути."""
+        resolved = Path(path).resolve()
+        cached = self.drill_cache.get(resolved)
+        if cached is not None:
+            return cached
+        drill = load_excellon_source(resolved, reference_bbox_mm=reference_bbox_mm)
+        self.drill_cache[resolved] = drill
+        return drill
+
+    def _selected_reference_bbox_mm(self) -> tuple[float, float, float, float] | None:
+        for pos in sorted(self.selected):
+            cell = self.cells.get(pos)
+            if cell is not None and cell.source is not None:
+                s = cell.source
+                return (
+                    s.origin_x_mm,
+                    s.origin_y_mm,
+                    s.origin_x_mm + s.width_mm,
+                    s.origin_y_mm + s.height_mm,
+                )
+        return None
+
+    def load_file_to_selected(self, path: Path | str) -> GerberSource | DrillSource:
+        """Загрузить Gerber или Excellon и разместить во всех выбранных ячейках."""
         if not self.selected:
             raise ValueError("не выбрано ни одной ячейки")
-        source = self.load_source(path)
+        file_path = Path(path)
+        kind = detect_file_kind(file_path)
+        if kind == "excellon":
+            drill = self.load_drill_source(
+                file_path,
+                reference_bbox_mm=self._selected_reference_bbox_mm(),
+            )
+            for pos in self.selected:
+                existing = self.cells.get(pos)
+                if existing is None:
+                    self.cells[pos] = CellState(drill=drill)
+                else:
+                    existing.drill = drill
+            return drill
+
+        source = self.load_source(file_path)
         for pos in self.selected:
             existing = self.cells.get(pos)
             if existing is None:
@@ -320,6 +384,28 @@ class PanelModel:
             else:
                 existing.source = source
         return source
+
+    def load_files_to_selected(
+        self,
+        paths: Sequence[Path | str],
+    ) -> list[GerberSource | DrillSource]:
+        """Загрузить один или несколько файлов (Gerber + Excellon) в выбранные ячейки.
+
+        Gerber-файлы загружаются первыми, чтобы у Excellon сразу был габарит платы
+        для точного определения формата координат при неоднозначном заголовке.
+        """
+        if not self.selected:
+            raise ValueError("не выбрано ни одной ячейки")
+        if not paths:
+            return []
+        classified = [(Path(p), detect_file_kind(p)) for p in paths]
+        ordered = [p for p, kind in classified if kind == "gerber"] + [
+            p for p, kind in classified if kind == "excellon"
+        ]
+        loaded: list[GerberSource | DrillSource] = []
+        for file_path in ordered:
+            loaded.append(self.load_file_to_selected(file_path))
+        return loaded
 
     def apply_transforms_to_selected(
         self,
@@ -442,8 +528,52 @@ class PanelModel:
         )
         return _apply_fiducials(layout) if self.auto_fiducials else layout
 
+    def collect_panel_drill(
+        self,
+        layout: PanelLayout,
+    ) -> tuple[list[DrillHole], list[DrillSlot]]:
+        """Собрать все отверстия и пазы панели (сверловка ячеек + автореперы)."""
+        holes: list[DrillHole] = []
+        slots: list[DrillSlot] = []
+        if self.export_drill:
+            for pl in layout.placements:
+                cell = pl.cell
+                if cell.drill is None:
+                    continue
+                if cell.source is not None:
+                    ref_ox = cell.source.origin_x_mm
+                    ref_oy = cell.source.origin_y_mm
+                    ref_w = cell.source.width_mm
+                    neg = cell.negative
+                    neg_margin = cell.negative_margin_mm
+                else:
+                    ref_ox = cell.drill.origin_x_mm
+                    ref_oy = cell.drill.origin_y_mm
+                    ref_w = cell.drill.width_mm
+                    neg = False
+                    neg_margin = 0.0
+                cell_holes, cell_slots = transform_cell_drill(
+                    cell.drill,
+                    ref_origin_x_mm=ref_ox,
+                    ref_origin_y_mm=ref_oy,
+                    ref_width_mm=ref_w,
+                    mirror_x=cell.mirror_x,
+                    negative=neg,
+                    negative_margin_mm=neg_margin,
+                    offset_x_mm=pl.content_x_mm,
+                    offset_y_mm=pl.content_y_mm,
+                )
+                holes.extend(cell_holes)
+                slots.extend(cell_slots)
+
+        if self.auto_fiducials and layout.fiducials:
+            for fx, fy in layout.fiducials:
+                holes.append(DrillHole(x_mm=fx, y_mm=fy, diameter_mm=FIDUCIAL_DIAMETER_MM))
+
+        return holes, slots
+
     def export_gerber(self, output_path: Path | str | None = None) -> GerberFile:
-        """Экспортировать текущую панель в плоский RS-274X Gerber."""
+        """Экспортировать текущую панель в плоский RS-274X Gerber и (при наличии) Excellon."""
         layout = self.compute_export_layout()
         if not layout.placements:
             raise ValueError("панель пуста: нечего сохранять")
@@ -452,9 +582,12 @@ class PanelModel:
             output_path=output_path,
             fiducials=layout.fiducials,
         )
-        if output_path is not None and self.auto_fiducials and layout.fiducials:
-            write_fiducials_excellon(
-                layout.fiducials,
-                Path(output_path).with_suffix(".drl"),
-            )
+        if output_path is not None:
+            holes, slots = self.collect_panel_drill(layout)
+            if holes or slots:
+                write_panel_excellon(
+                    holes,
+                    slots,
+                    Path(output_path).with_suffix(".drl"),
+                )
         return panel

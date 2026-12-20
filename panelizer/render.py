@@ -12,22 +12,27 @@ from gerbonara.utils import MM
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QTransform
 
-from .gerber_io import GerberSource
+from .gerber_io import DrillSource, GerberSource
 
 __all__ = [
     "COPPER_COLOR",
+    "DRILL_FILL_COLOR",
+    "DRILL_RING_COLOR",
     "SUBSTRATE_COLOR",
     "CellRenderer",
 ]
 
 SUBSTRATE_COLOR = QColor("#1b2620")
 COPPER_COLOR = QColor("#d9a441")
+DRILL_FILL_COLOR = QColor("#0f141a")
+DRILL_RING_COLOR = QColor("#8fb4d8")
 MAX_IMAGE_DIM_PX = 1024
 
 
 @dataclass(frozen=True, slots=True)
 class _RenderKey:
-    path: Path
+    path: Path | None
+    drill_path: Path | None
     mirror_x: bool
     negative: bool
     negative_margin_mm: float
@@ -213,26 +218,43 @@ class CellRenderer:
 
     def render(
         self,
-        source: GerberSource,
+        source: GerberSource | None,
         *,
+        drill: DrillSource | None = None,
         mirror_x: bool,
         negative: bool,
         negative_margin_mm: float,
         max_px: int = MAX_IMAGE_DIM_PX,
     ) -> QImage:
-        """Вернуть QImage ячейки с учётом зеркала и негатива."""
-        margin = float(negative_margin_mm) if negative else 0.0
-        eff_w = max(source.width_mm + 2.0 * margin, 1e-3)
-        eff_h = max(source.height_mm + 2.0 * margin, 1e-3)
+        """Вернуть QImage ячейки с учётом зеркала, негатива и сверловки Excellon."""
+        if source is None and drill is None:
+            raise ValueError("не заданы ни Gerber, ни Excellon для отрисовки")
+
+        if source is not None:
+            margin = float(negative_margin_mm) if negative else 0.0
+            eff_w = max(source.width_mm + 2.0 * margin, 1e-3)
+            eff_h = max(source.height_mm + 2.0 * margin, 1e-3)
+            ref_ox = source.origin_x_mm
+            ref_oy = source.origin_y_mm
+            use_negative = negative
+        else:
+            assert drill is not None
+            margin = 0.0
+            eff_w = max(drill.width_mm, 1e-3)
+            eff_h = max(drill.height_mm, 1e-3)
+            ref_ox = drill.origin_x_mm
+            ref_oy = drill.origin_y_mm
+            use_negative = False
 
         scale = min(max_px / eff_w, max_px / eff_h)
         width_px = max(16, round(eff_w * scale))
         height_px = max(16, round(eff_h * scale))
 
         key = _RenderKey(
-            path=source.path,
+            path=source.path if source is not None else None,
+            drill_path=drill.path if drill is not None else None,
             mirror_x=mirror_x,
-            negative=negative,
+            negative=use_negative,
             negative_margin_mm=margin,
             width_px=width_px,
             height_px=height_px,
@@ -242,7 +264,7 @@ class CellRenderer:
             return cached
 
         image = QImage(width_px, height_px, QImage.Format.Format_ARGB32)
-        bg = COPPER_COLOR if negative else SUBSTRATE_COLOR
+        bg = COPPER_COLOR if use_negative else SUBSTRATE_COLOR
         image.fill(bg)
 
         painter = QPainter(image)
@@ -261,15 +283,63 @@ class CellRenderer:
             transform.translate(margin, margin)
         painter.setTransform(transform)
 
-        for prim in self._get_primitives(source):
-            _draw_primitive(
-                painter,
-                prim,
-                copper=COPPER_COLOR,
-                substrate=SUBSTRATE_COLOR,
-                negative=negative,
-            )
+        if source is not None:
+            for prim in self._get_primitives(source):
+                _draw_primitive(
+                    painter,
+                    prim,
+                    copper=COPPER_COLOR,
+                    substrate=SUBSTRATE_COLOR,
+                    negative=use_negative,
+                )
+
+        if drill is not None:
+            self._draw_drill(painter, drill, ref_ox=ref_ox, ref_oy=ref_oy)
 
         painter.end()
         self._images[key] = image
         return image
+
+    def _draw_drill(
+        self,
+        painter: QPainter,
+        drill: DrillSource,
+        *,
+        ref_ox: float,
+        ref_oy: float,
+    ) -> None:
+        ring_pen = QPen(DRILL_RING_COLOR, 1.0)
+        ring_pen.setCosmetic(True)
+
+        # Пазы (G85)
+        for slot in drill.slots:
+            x1 = slot.x1_mm - ref_ox
+            y1 = slot.y1_mm - ref_oy
+            x2 = slot.x2_mm - ref_ox
+            y2 = slot.y2_mm - ref_oy
+            p1 = QPointF(x1, y1)
+            p2 = QPointF(x2, y2)
+            edge_pen = QPen(
+                DRILL_RING_COLOR,
+                slot.diameter_mm,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(edge_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawLine(p1, p2)
+            fill_pen = QPen(
+                DRILL_FILL_COLOR,
+                max(slot.diameter_mm * 0.72, 0.05),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(fill_pen)
+            painter.drawLine(p1, p2)
+
+        # Круглые отверстия
+        painter.setPen(ring_pen)
+        painter.setBrush(DRILL_FILL_COLOR)
+        for hole in drill.holes:
+            r = hole.diameter_mm / 2.0
+            painter.drawEllipse(QPointF(hole.x_mm - ref_ox, hole.y_mm - ref_oy), r, r)

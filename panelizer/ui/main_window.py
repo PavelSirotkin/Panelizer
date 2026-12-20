@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from panelizer.gerber_io import GerberLoadError
+from panelizer.gerber_io import DrillSource, GerberLoadError
 from panelizer.model import PanelModel
 from version import VERSION
 
@@ -31,8 +32,11 @@ from .canvas import PanelCanvas
 
 __all__ = ["MainWindow", "resource_path"]
 
-_GERBER_FILTER = (
+_FILE_FILTER = (
+    "Gerber и Excellon (*.gbr *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gm1 *.ger *.art *.pho "
+    "*.drl *.xln *.exc *.txt);;"
     "Файлы Gerber (*.gbr *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gm1 *.ger *.art *.pho);;"
+    "Файлы сверловки Excellon (*.drl *.xln *.exc *.txt);;"
     "Все файлы (*.*)"
 )
 
@@ -206,6 +210,10 @@ class MainWindow(QMainWindow):
 
         self.load_btn = QPushButton("Файл…", card)
         self.load_btn.setObjectName("secondaryAccent")
+        self.load_btn.setToolTip(
+            "Загрузить Gerber и/или Excellon в выбранные ячейки "
+            "(можно выбрать оба файла сразу)"
+        )
         self.clear_btn = QPushButton("Очистить", card)
         self.clear_btn.setObjectName("dangerButton")
         self.select_all_btn = QPushButton("Выбрать все", card)
@@ -264,18 +272,32 @@ class MainWindow(QMainWindow):
         card, card_layout = _make_card("Экспорт", parent)
         self.export_btn = QPushButton("Создать панель", card)
         self.export_btn.setObjectName("primaryButton")
-        self.export_btn.setMinimumWidth(160)
+        self.export_btn.setMinimumWidth(180)
         self.export_btn.clicked.connect(self._on_export_panel)
+
+        opts_row = QHBoxLayout()
+        opts_row.setContentsMargins(0, 0, 0, 0)
+        opts_row.setSpacing(12)
 
         self.fiducials_cb = QCheckBox("Автореперы (Ø 0.5 мм)", card)
         self.fiducials_cb.setToolTip(
             "Добавить 4 опорных отверстия Ø 0.5 мм по углам панели "
-            "и сохранить рядом Excellon-файл (.drl)"
+            "и включить их в Excellon-файл (.drl)"
         )
         self.fiducials_cb.toggled.connect(self._on_fiducials_changed)
 
+        self.drill_cb = QCheckBox("Сверловка", card)
+        self.drill_cb.setToolTip(
+            "При сохранении панели создать Excellon-файл (.drl) "
+            "со сверловкой всех ячеек"
+        )
+        self.drill_cb.toggled.connect(self.model.set_export_drill)
+
+        opts_row.addWidget(self.fiducials_cb)
+        opts_row.addWidget(self.drill_cb)
+
         card_layout.addWidget(self.export_btn)
-        card_layout.addWidget(self.fiducials_cb)
+        card_layout.addLayout(opts_row)
         return card
 
     def _on_grid_changed(self) -> None:
@@ -314,40 +336,50 @@ class MainWindow(QMainWindow):
         if not self.model.selected:
             QMessageBox.information(
                 self,
-                "Загрузка Gerber",
+                "Загрузка файла",
                 "Сначала выберите одну или несколько ячеек на сетке.",
             )
             return
 
-        file_str, _ = QFileDialog.getOpenFileName(
+        file_list, _ = QFileDialog.getOpenFileNames(
             self,
-            "Выберите Gerber-файл",
+            "Выберите Gerber и/или Excellon",
             str(self._last_dir),
-            _GERBER_FILTER,
+            _FILE_FILTER,
         )
-        if not file_str:
+        if not file_list:
             return
 
-        path = Path(file_str)
-        self._last_dir = path.parent
-        self.load_gerber_into_selected(path)
+        paths = [Path(item) for item in file_list]
+        self._last_dir = paths[0].parent
+        self.load_files_into_selected(paths)
 
-    def load_gerber_into_selected(self, path: Path) -> bool:
-        """Загрузить указанный Gerber-файл в выбранные ячейки и обновить UI."""
-        try:
-            source = self.model.load_file_to_selected(path)
-        except (GerberLoadError, ValueError) as exc:
-            QMessageBox.critical(self, "Ошибка загрузки Gerber", str(exc))
+    def load_files_into_selected(self, paths: Sequence[Path]) -> bool:
+        """Загрузить Gerber и/или Excellon файлы в выбранные ячейки и обновить UI."""
+        if not paths:
             return False
+        try:
+            loaded = self.model.load_files_to_selected(paths)
+        except (GerberLoadError, ValueError) as exc:
+            QMessageBox.critical(self, "Ошибка загрузки файла", str(exc))
+            return False
+
+        if any(isinstance(item, DrillSource) for item in loaded):
+            self.drill_cb.setChecked(True)
 
         self.model.clear_selection()
         self.canvas.fit_view()
         self._refresh_status()
-        if source.warnings:
-            self.hover_label.setText(
-                f"Загружен {source.name} ({len(source.warnings)} предупрежд.)"
-            )
+
+        warn_count = sum(len(item.warnings) for item in loaded)
+        if warn_count:
+            names = ", ".join(item.name for item in loaded)
+            self.hover_label.setText(f"Загружено: {names} ({warn_count} предупрежд.)")
         return True
+
+    def load_gerber_into_selected(self, path: Path) -> bool:
+        """Загрузить один файл (Gerber или Excellon) в выбранные ячейки."""
+        return self.load_files_into_selected([path])
 
     def _on_apply_transforms(self) -> None:
         if not self.model.selected:
@@ -394,13 +426,19 @@ class MainWindow(QMainWindow):
             return False
 
         layout = self.model.compute_export_layout()
-        saved_names = out_path.name
-        if self.model.auto_fiducials:
-            saved_names = f"{out_path.name} + {out_path.with_suffix('.drl').name}"
-        self.hover_label.setText(
-            f"Сохранено: {saved_names} ({layout.panel_width_mm:.2f} × "
-            f"{layout.panel_height_mm:.2f} мм)"
-        )
+        drl_path = out_path.with_suffix(".drl")
+        holes, slots = self.model.collect_panel_drill(layout)
+        size_part = f"{layout.panel_width_mm:.2f} × {layout.panel_height_mm:.2f} мм"
+        if holes or slots:
+            self.hover_label.setText(
+                f"Сохранено: {out_path.name} + {drl_path.name} ({size_part})"
+            )
+        elif self.model.export_drill:
+            self.hover_label.setText(
+                f"Сохранено: {out_path.name} (сверловка не загружена — .drl не создан)"
+            )
+        else:
+            self.hover_label.setText(f"Сохранено: {out_path.name} ({size_part})")
         return True
 
     def _on_cell_hovered(self, row: int, col: int) -> None:
@@ -419,9 +457,18 @@ class MainWindow(QMainWindow):
             self.hover_label.setText("")
             return
         cell = self.model.cell_at(row, col)
-        if cell.source is None:
+        if cell.is_empty:
             self.hover_label.setText(f"Ячейка [{row + 1}, {col + 1}]: пусто")
             return
+        names: list[str] = []
+        if cell.source is not None:
+            names.append(cell.source.name)
+        if cell.drill is not None:
+            drill_info = f"{cell.drill.name} ({len(cell.drill.holes)} отв."
+            if cell.drill.slots:
+                drill_info += f", {len(cell.drill.slots)} паз."
+            drill_info += ")"
+            names.append(drill_info)
         tags: list[str] = []
         if cell.negative:
             if cell.negative_margin_mm > 0.0:
@@ -432,7 +479,7 @@ class MainWindow(QMainWindow):
             tags.append("Зеркало")
         tag_str = f"  [{' | '.join(tags)}]" if tags else ""
         self.hover_label.setText(
-            f"Ячейка [{row + 1}, {col + 1}]: {cell.source.name} "
+            f"Ячейка [{row + 1}, {col + 1}]: {' + '.join(names)} "
             f"({cell.effective_width_mm:.2f} × {cell.effective_height_mm:.2f} мм){tag_str}"
         )
 

@@ -278,7 +278,7 @@ class PanelCanvas(QWidget):
         is_selected = (pl.row, pl.col) in self.model.selected
         is_hovered = self._hovered == (pl.row, pl.col)
 
-        if cell.source is None:
+        if cell.is_empty:
             painter.setBrush(_EMPTY_HOVER_FILL if is_hovered else _EMPTY_FILL)
             painter.setPen(QPen(_EMPTY_BORDER, 1.0, Qt.PenStyle.DashLine))
             painter.drawRoundedRect(cell_rect, 4.0, 4.0)
@@ -304,6 +304,7 @@ class PanelCanvas(QWidget):
             )
             image = self.renderer.render(
                 cell.source,
+                drill=cell.drill,
                 mirror_x=cell.mirror_x,
                 negative=cell.negative,
                 negative_margin_mm=cell.negative_margin_mm,
@@ -311,6 +312,8 @@ class PanelCanvas(QWidget):
             painter.drawImage(content_rect, image)
 
             flags: list[str] = []
+            if cell.drill is not None:
+                flags.append("СВ")
             if cell.negative:
                 flags.append("НЕГ")
             if cell.mirror_x:

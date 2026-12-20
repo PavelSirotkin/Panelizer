@@ -250,6 +250,52 @@ def test_theme_applies_cleanly_without_font_drift(qtbot: QtBot) -> None:
     assert not pixmap.isNull()
 
 
+def test_simultaneous_gerber_and_excellon_load_and_export(
+    qtbot: QtBot, tmp_path: Path
+) -> None:
+    board_gbr = ROOT / "samples" / "Altium" / "Board_Copper_Signal_Top.gbr"
+    board_drl = ROOT / "samples" / "Altium" / "Board-RoundHoles.TXT"
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1120, 760)
+    win.show()
+    qtbot.waitExposed(win)
+
+    assert win.drill_cb.isChecked() is False
+    win.model.set_selected(0, 0, True)
+    assert win.load_files_into_selected([board_drl, board_gbr]) is True
+
+    # Автовыбор «Сверловка» и автоснятие выделения после загрузки
+    assert win.drill_cb.isChecked() is True
+    assert win.model.export_drill is True
+    assert win.model.selected == set()
+
+    cell = win.model.cell_at(0, 0)
+    assert cell.source is not None
+    assert cell.drill is not None
+
+    win._on_cell_hovered(0, 0)
+    assert "Board_Copper_Signal_Top.gbr" in win.hover_label.text()
+    assert "Board-RoundHoles.TXT" in win.hover_label.text()
+    assert "136 отв." in win.hover_label.text()
+
+    win.canvas.repaint()
+
+    out_gbr = tmp_path / "combo.gbr"
+    assert win.export_panel_to_file(out_gbr) is True
+    assert out_gbr.exists()
+    assert out_gbr.with_suffix(".drl").exists()
+    assert "combo.drl" in win.hover_label.text()
+
+    # Если снять «Сверловка» (и «Автореперы» выключены) — .drl не создаётся
+    win.drill_cb.setChecked(False)
+    out_only = tmp_path / "only_gbr.gbr"
+    assert win.export_panel_to_file(out_only) is True
+    assert out_only.exists()
+    assert not out_only.with_suffix(".drl").exists()
+
+
 def test_main_smoke_exits_zero() -> None:
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"

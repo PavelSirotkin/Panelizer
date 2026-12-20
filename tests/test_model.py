@@ -10,7 +10,13 @@ from gerbonara import apertures as ap
 from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
 
-from panelizer.gerber_io import FIDUCIAL_DIAMETER_MM, FIDUCIAL_MARGIN_MM, GerberSource
+from panelizer.gerber_io import (
+    FIDUCIAL_DIAMETER_MM,
+    FIDUCIAL_MARGIN_MM,
+    DrillHole,
+    DrillSource,
+    GerberSource,
+)
 from panelizer.model import DEFAULT_EMPTY_CELL_MM, CellState, PanelModel
 
 
@@ -264,3 +270,117 @@ class TestLayoutComputation:
         assert exp.panel_width_mm == 0.0
         assert exp.panel_height_mm == 0.0
         assert exp.fiducials == ()
+
+    def test_load_gerber_and_drill_order_independent_and_flags_matrix(
+        self, tmp_path: Path
+    ) -> None:
+        samples = Path(__file__).resolve().parent.parent / "samples" / "Altium"
+        gbr = samples / "Board_Copper_Signal_Top.gbr"
+        drl = samples / "Board-RoundHoles.TXT"
+
+        m1 = PanelModel(rows=1, cols=1)
+        m1.set_export_drill(True)
+        m1.set_selected(0, 0, True)
+        m1.load_file_to_selected(gbr)
+        m1.load_file_to_selected(drl)
+
+        m2 = PanelModel(rows=1, cols=1)
+        m2.set_export_drill(True)
+        m2.set_selected(0, 0, True)
+        m2.load_file_to_selected(drl)
+        m2.load_file_to_selected(gbr)
+
+        h1, s1 = m1.collect_panel_drill(m1.compute_export_layout())
+        h2, s2 = m2.collect_panel_drill(m2.compute_export_layout())
+        assert s1 == s2 == []
+        assert len(h1) == len(h2) == 136
+        for a, b in zip(h1, h2, strict=True):
+            assert a.x_mm == pytest.approx(b.x_mm, abs=1e-6)
+            assert a.y_mm == pytest.approx(b.y_mm, abs=1e-6)
+
+        # Матрица (auto_fiducials, export_drill)
+        for use_fid, use_drill, expect_drl, expect_count in (
+            (False, False, False, 0),
+            (False, True, True, 136),
+            (True, False, True, 4),
+            (True, True, True, 140),
+        ):
+            m1.set_auto_fiducials(use_fid)
+            m1.set_export_drill(use_drill)
+            out = tmp_path / f"m_{int(use_fid)}_{int(use_drill)}.gbr"
+            m1.export_gerber(out)
+            drl_out = out.with_suffix(".drl")
+            assert drl_out.exists() is expect_drl
+            if expect_drl:
+                holes, _ = m1.collect_panel_drill(m1.compute_export_layout())
+                assert len(holes) == expect_count
+
+        # Очистка удаляет и Gerber, и Excellon
+        m1.set_selected(0, 0, True)
+        assert m1.clear_selected() == 1
+        assert m1.cell_at(0, 0).source is None
+        assert m1.cell_at(0, 0).drill is None
+        assert m1.has_drill is False
+
+    def test_drill_only_cell_is_not_empty_and_exports_when_enabled(
+        self, tmp_path: Path
+    ) -> None:
+        drill = DrillSource(
+            path=Path("virtual/only.drl"),
+            name="only.drl",
+            holes=(DrillHole(x_mm=10.0, y_mm=20.0, diameter_mm=0.8),),
+            slots=(),
+            origin_x_mm=9.6,
+            origin_y_mm=19.6,
+            width_mm=0.8,
+            height_mm=0.8,
+        )
+        model = PanelModel(rows=1, cols=1)
+        model.set_export_drill(True)
+        model.cells[(0, 0)] = CellState(drill=drill)
+        assert not model.cell_at(0, 0).is_empty
+        assert model.occupied_count == 1
+        out = tmp_path / "drill_only.gbr"
+        model.export_gerber(out)
+        assert out.exists()
+        assert out.with_suffix(".drl").exists()
+
+    def test_load_files_orders_gerber_before_excellon(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import panelizer.model as model_mod
+
+        samples = Path(__file__).resolve().parent.parent / "samples" / "Altium"
+        gbr = samples / "Board_Copper_Signal_Top.gbr"
+        drl = samples / "Board-RoundHoles.TXT"
+
+        seen_refs: list[tuple[float, float, float, float] | None] = []
+        real_loader = model_mod.load_excellon_source
+
+        def spy_loader(
+            path: Path | str,
+            *,
+            reference_bbox_mm: tuple[float, float, float, float] | None = None,
+        ) -> DrillSource:
+            seen_refs.append(reference_bbox_mm)
+            return real_loader(path, reference_bbox_mm=reference_bbox_mm)
+
+        monkeypatch.setattr(model_mod, "load_excellon_source", spy_loader)
+        model = PanelModel(rows=1, cols=1)
+        model.set_selected(0, 0, True)
+        # Передаём Excellon первым, но Gerber должен загрузиться раньше
+        model.load_files_to_selected([drl, gbr])
+        assert seen_refs and seen_refs[0] is not None
+        assert tmp_path.exists()
+
+    def test_export_drill_true_without_loaded_drill_writes_no_drl(
+        self, tmp_path: Path
+    ) -> None:
+        model = PanelModel(rows=1, cols=1)
+        model.set_export_drill(True)
+        model.set_auto_fiducials(False)
+        model.cells[(0, 0)] = CellState(source=_make_source("a.gbr", 10.0, 10.0))
+        out = tmp_path / "no_drill.gbr"
+        model.export_gerber(out)
+        assert out.exists()
+        assert not out.with_suffix(".drl").exists()

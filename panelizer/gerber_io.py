@@ -10,32 +10,56 @@ import warnings
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from gerbonara import GerberFile
+from gerbonara import ExcellonFile, GerberFile
 from gerbonara import apertures as ap
 from gerbonara import graphic_objects as go
 from gerbonara import graphic_primitives as gp
+from gerbonara.cam import FileSettings as CamFileSettings
 from gerbonara.rs274x import FileSettings
-from gerbonara.utils import MM
+from gerbonara.utils import MM, Inch
 
 __all__ = [
     "EXPORT_SETTINGS",
     "FIDUCIAL_DIAMETER_MM",
     "FIDUCIAL_MARGIN_MM",
+    "DrillHole",
+    "DrillSlot",
+    "DrillSource",
     "GerberLoadError",
     "GerberSource",
+    "detect_file_kind",
     "export_panel_gerber",
+    "load_excellon_source",
     "load_gerber_source",
     "mirror_object_x",
     "read_gerber_text",
+    "transform_cell_drill",
     "transform_cell_objects",
     "write_fiducials_excellon",
+    "write_panel_excellon",
 ]
 
 EXPORT_SETTINGS = FileSettings(unit=MM, number_format=(4, 6))
 FIDUCIAL_DIAMETER_MM = 0.5
 FIDUCIAL_MARGIN_MM = 3.0
+
+_EXCELLON_EXTS = frozenset({".drl", ".xln", ".exc", ".txt"})
+_EXCELLON_TOOL_RE = re.compile(r"^T\d+.*C[\d.]+", re.MULTILINE)
+_FORMAT_LINE_RE = re.compile(r"format", re.IGNORECASE)
+_FORMAT_DIGITS_RE = re.compile(r"(\d)[.:,](\d)")
+_HEADER_SCAN_LINES = 30
+_TYPICAL_EXCELLON_FORMATS = ((3, 3), (2, 4), (3, 2), (2, 3))
+_ZERO_MARKERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"TRAILING\s+ZEROS\s+INCLUDED"), "leading"),
+    (re.compile(r"LEADING\s+ZEROS\s+INCLUDED"), "trailing"),
+    (re.compile(r"SUPPRESS\w*\s+LEADING"), "leading"),
+    (re.compile(r"SUPPRESS\w*\s+TRAILING"), "trailing"),
+    (re.compile(r"\bLZ\b"), "leading"),
+    (re.compile(r"\bTZ\b"), "trailing"),
+)
+_FIT_MARGIN_MM = 5.0
 
 _FS_RE = re.compile(r"%FS([LT])([AI])X(\d)(\d)Y(\d)(\d)\*%")
 _MO_RE = re.compile(r"%MO(MM|IN)\*%")
@@ -85,6 +109,71 @@ class GerberSource:
     width_mm: float
     height_mm: float
     warnings: tuple[str, ...] = ()
+    #: Исходный нижний-левый угол в координатах CAD (мм) до нормализации.
+    #: Нужен для точного совмещения со сверловкой Excellon.
+    origin_x_mm: float = 0.0
+    origin_y_mm: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class DrillHole:
+    """Круглое отверстие Excellon в миллиметрах."""
+
+    x_mm: float
+    y_mm: float
+    diameter_mm: float
+
+
+@dataclass(frozen=True, slots=True)
+class DrillSlot:
+    """Паз (слот G85) Excellon в миллиметрах."""
+
+    x1_mm: float
+    y1_mm: float
+    x2_mm: float
+    y2_mm: float
+    diameter_mm: float
+
+
+@dataclass(frozen=True, slots=True)
+class DrillSource:
+    """Загруженный файл сверловки Excellon в исходных координатах CAD (мм)."""
+
+    path: Path
+    name: str
+    holes: tuple[DrillHole, ...]
+    slots: tuple[DrillSlot, ...]
+    origin_x_mm: float
+    origin_y_mm: float
+    width_mm: float
+    height_mm: float
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def total_count(self) -> int:
+        return len(self.holes) + len(self.slots)
+
+
+def detect_file_kind(
+    path: Path | str,
+    text: str | None = None,
+) -> Literal["gerber", "excellon"]:
+    """Определить тип файла по содержимому (с запасным вариантом по расширению)."""
+    file_path = Path(path)
+    content = text if text is not None else read_gerber_text(file_path)
+
+    if _FS_RE.search(content) or _ADD_RE.search(content) or _MO_RE.search(content):
+        return "gerber"
+
+    upper = "\n".join(content.splitlines()[:_HEADER_SCAN_LINES]).upper()
+    if "M48" in upper or (
+        ("METRIC" in upper or "INCH" in upper) and _EXCELLON_TOOL_RE.search(upper)
+    ):
+        return "excellon"
+
+    if file_path.suffix.lower() in _EXCELLON_EXTS:
+        return "excellon"
+    return "gerber"
 
 
 def read_gerber_text(path: Path) -> str:
@@ -288,7 +377,229 @@ def load_gerber_source(path: Path | str) -> GerberSource:
         width_mm=float(width_mm),
         height_mm=float(height_mm),
         warnings=tuple(warn_list),
+        origin_x_mm=float(min_x),
+        origin_y_mm=float(min_y),
     )
+
+
+def _excellon_header_lines(text: str) -> list[str]:
+    lines: list[str] = []
+    for line in text.splitlines()[:_HEADER_SCAN_LINES]:
+        if line.strip() == "%":
+            break
+        lines.append(line)
+    return lines
+
+
+def _excellon_declared_format(text: str) -> tuple[int, int] | None:
+    for line in _excellon_header_lines(text):
+        if _FORMAT_LINE_RE.search(line) is None:
+            continue
+        digits = _FORMAT_DIGITS_RE.search(line)
+        if digits is not None:
+            return int(digits.group(1)), int(digits.group(2))
+    return None
+
+
+def _excellon_declared_zeros(text: str) -> str | None:
+    header = "\n".join(_excellon_header_lines(text)).upper()
+    for pattern, mode in _ZERO_MARKERS:
+        if pattern.search(header):
+            return mode
+    return None
+
+
+def _excellon_candidate_settings(
+    text: str,
+    formats: tuple[tuple[int, int], ...] = _TYPICAL_EXCELLON_FORMATS,
+) -> list[CamFileSettings]:
+    upper = "\n".join(_excellon_header_lines(text)).upper()
+    if "METRIC" in upper:
+        units = [MM]
+    elif "INCH" in upper:
+        units = [Inch]
+    else:
+        units = [MM, Inch]
+    zeros = _excellon_declared_zeros(text) or "leading"
+    return [
+        CamFileSettings(unit=unit, zeros=zeros, number_format=fmt)
+        for unit in units
+        for fmt in formats
+    ]
+
+
+def _extract_drill_geometry(
+    parsed: ExcellonFile,
+) -> tuple[list[DrillHole], list[DrillSlot], float, float, float, float]:
+    holes: list[DrillHole] = []
+    slots: list[DrillSlot] = []
+    min_x = math.inf
+    min_y = math.inf
+    max_x = -math.inf
+    max_y = -math.inf
+
+    for obj in parsed.objects:
+        if not hasattr(obj, "tool") or obj.tool is None:
+            continue
+        diam_mm = float(obj.tool.unit.convert_to(MM, float(obj.tool.diameter)))
+        if diam_mm <= 0.0:
+            continue
+        radius = diam_mm / 2.0
+        conv = obj.unit.convert_to
+        if isinstance(obj, go.Flash):
+            x_mm = float(conv(MM, float(obj.x)))
+            y_mm = float(conv(MM, float(obj.y)))
+            holes.append(DrillHole(x_mm=x_mm, y_mm=y_mm, diameter_mm=diam_mm))
+            min_x = min(min_x, x_mm - radius)
+            max_x = max(max_x, x_mm + radius)
+            min_y = min(min_y, y_mm - radius)
+            max_y = max(max_y, y_mm + radius)
+        elif isinstance(obj, go.Line):
+            x1_mm = float(conv(MM, float(obj.x1)))
+            y1_mm = float(conv(MM, float(obj.y1)))
+            x2_mm = float(conv(MM, float(obj.x2)))
+            y2_mm = float(conv(MM, float(obj.y2)))
+            slots.append(
+                DrillSlot(
+                    x1_mm=x1_mm,
+                    y1_mm=y1_mm,
+                    x2_mm=x2_mm,
+                    y2_mm=y2_mm,
+                    diameter_mm=diam_mm,
+                )
+            )
+            min_x = min(min_x, x1_mm - radius, x2_mm - radius)
+            max_x = max(max_x, x1_mm + radius, x2_mm + radius)
+            min_y = min(min_y, y1_mm - radius, y2_mm - radius)
+            max_y = max(max_y, y1_mm + radius, y2_mm + radius)
+
+    return holes, slots, min_x, min_y, max_x, max_y
+
+
+def _parse_excellon_attempt(
+    text: str,
+    filename: str,
+    settings: CamFileSettings | None,
+) -> tuple[ExcellonFile | None, list[str], str | None]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            parsed = ExcellonFile.from_string(
+                text,
+                filename=filename,
+                settings=settings,
+            )
+        except Exception as exc:
+            return None, [], str(exc)
+    return parsed, [str(rec.message) for rec in caught], None
+
+
+def _bbox_fits(
+    drill_bbox: tuple[float, float, float, float],
+    ref_bbox: tuple[float, float, float, float],
+) -> bool:
+    d_min_x, d_min_y, d_max_x, d_max_y = drill_bbox
+    r_min_x, r_min_y, r_max_x, r_max_y = ref_bbox
+    return (
+        d_min_x >= r_min_x - _FIT_MARGIN_MM
+        and d_min_y >= r_min_y - _FIT_MARGIN_MM
+        and d_max_x <= r_max_x + _FIT_MARGIN_MM
+        and d_max_y <= r_max_y + _FIT_MARGIN_MM
+    )
+
+
+def load_excellon_source(
+    path: Path | str,
+    *,
+    reference_bbox_mm: tuple[float, float, float, float] | None = None,
+) -> DrillSource:
+    """Загрузить файл сверловки Excellon в мм с сохранением исходной СК CAD."""
+    file_path = Path(path)
+    text = read_gerber_text(file_path)
+
+    parsed, warn_list, last_err = _parse_excellon_attempt(text, file_path.name, None)
+    if parsed is None:
+        declared = _excellon_declared_format(text)
+        formats = (declared,) if declared is not None else _TYPICAL_EXCELLON_FORMATS
+        best: tuple[ExcellonFile, list[str]] | None = None
+        fallback: tuple[ExcellonFile, list[str]] | None = None
+        for settings in _excellon_candidate_settings(text, formats=formats):
+            cand, cand_warns, err = _parse_excellon_attempt(text, file_path.name, settings)
+            if cand is None:
+                last_err = err or last_err
+                continue
+            holes, slots, min_x, min_y, max_x, max_y = _extract_drill_geometry(cand)
+            if not holes and not slots:
+                continue
+            if fallback is None:
+                fallback = (cand, cand_warns)
+            if reference_bbox_mm is not None and _bbox_fits(
+                (min_x, min_y, max_x, max_y), reference_bbox_mm
+            ):
+                best = (cand, cand_warns)
+                break
+        chosen = best if best is not None else fallback
+        if chosen is None:
+            detail = f": {last_err}" if last_err else ""
+            raise GerberLoadError(f"не удалось разобрать файл сверловки Excellon{detail}")
+        parsed, warn_list = chosen
+        if declared is None:
+            warn_list.append("разрядность Excellon не объявлена; формат подобран автоматически")
+
+    holes, slots, min_x, min_y, max_x, max_y = _extract_drill_geometry(parsed)
+    if not holes and not slots:
+        raise GerberLoadError("файл сверловки не содержит отверстий")
+
+    return DrillSource(
+        path=file_path.resolve(),
+        name=file_path.name,
+        holes=tuple(holes),
+        slots=tuple(slots),
+        origin_x_mm=float(min_x),
+        origin_y_mm=float(min_y),
+        width_mm=float(max(0.0, max_x - min_x)),
+        height_mm=float(max(0.0, max_y - min_y)),
+        warnings=tuple(warn_list),
+    )
+
+
+def transform_cell_drill(
+    drill: DrillSource,
+    *,
+    ref_origin_x_mm: float,
+    ref_origin_y_mm: float,
+    ref_width_mm: float,
+    mirror_x: bool,
+    negative: bool,
+    negative_margin_mm: float,
+    offset_x_mm: float,
+    offset_y_mm: float,
+) -> tuple[list[DrillHole], list[DrillSlot]]:
+    """Перевести отверстия и пазы одной ячейки в координаты панели."""
+    if negative_margin_mm < 0.0:
+        raise ValueError("отступ негатива не может быть отрицательным")
+    margin = float(negative_margin_mm) if negative else 0.0
+
+    def _map_pt(x_mm: float, y_mm: float) -> tuple[float, float]:
+        nx = x_mm - ref_origin_x_mm
+        ny = y_mm - ref_origin_y_mm
+        if mirror_x:
+            nx = ref_width_mm - nx
+        nx += margin + offset_x_mm
+        ny += margin + offset_y_mm
+        return nx, ny
+
+    out_holes = [
+        DrillHole(x_mm=nx, y_mm=ny, diameter_mm=h.diameter_mm)
+        for h in drill.holes
+        for nx, ny in (_map_pt(h.x_mm, h.y_mm),)
+    ]
+    out_slots = [
+        DrillSlot(x1_mm=nx1, y1_mm=ny1, x2_mm=nx2, y2_mm=ny2, diameter_mm=s.diameter_mm)
+        for s in drill.slots
+        for (nx1, ny1), (nx2, ny2) in ((_map_pt(s.x1_mm, s.y1_mm), _map_pt(s.x2_mm, s.y2_mm)),)
+    ]
+    return out_holes, out_slots
 
 
 def _mirror_arc_centers(
@@ -596,6 +907,44 @@ def export_panel_gerber(
     return panel
 
 
+def write_panel_excellon(
+    holes: Sequence[DrillHole],
+    slots: Sequence[DrillSlot],
+    output_path: Path | str,
+) -> Path:
+    """Записать общий Excellon-файл (отверстия и пазы G85) в мм с точками."""
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    by_tool: dict[float, list[str]] = {}
+    for hole in holes:
+        key = round(float(hole.diameter_mm), 4)
+        by_tool.setdefault(key, []).append(f"X{hole.x_mm:.4f}Y{hole.y_mm:.4f}")
+    for slot in slots:
+        key = round(float(slot.diameter_mm), 4)
+        by_tool.setdefault(key, []).append(
+            f"X{slot.x1_mm:.4f}Y{slot.y1_mm:.4f}G85X{slot.x2_mm:.4f}Y{slot.y2_mm:.4f}"
+        )
+
+    sorted_diams = sorted(by_tool)
+    lines = [
+        "M48",
+        ";Panelizer drill export",
+        "FMAT,2",
+        "METRIC,TZ",
+        "G90",
+    ]
+    for idx, diam in enumerate(sorted_diams, start=1):
+        lines.append(f"T{idx:02d}C{diam:.3f}")
+    lines.extend(["%", "G05"])
+    for idx, diam in enumerate(sorted_diams, start=1):
+        lines.append(f"T{idx:02d}")
+        lines.extend(by_tool[diam])
+    lines.extend(["T00", "M30"])
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return dest
+
+
 def write_fiducials_excellon(
     fiducials: Sequence[tuple[float, float]],
     output_path: Path | str,
@@ -603,21 +952,8 @@ def write_fiducials_excellon(
     diameter_mm: float = FIDUCIAL_DIAMETER_MM,
 ) -> Path:
     """Записать Excellon-файл реперных отверстий в мм с явными десятичными точками."""
-    dest = Path(output_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        "M48",
-        ";Panelizer auto-fiducials",
-        "FMAT,2",
-        "METRIC,TZ",
-        "G90",
-        f"T01C{diameter_mm:.3f}",
-        "%",
-        "G05",
-        "T01",
+    holes = [
+        DrillHole(x_mm=float(fx), y_mm=float(fy), diameter_mm=diameter_mm)
+        for fx, fy in fiducials
     ]
-    for fx, fy in fiducials:
-        lines.append(f"X{fx:.4f}Y{fy:.4f}")
-    lines.extend(["T00", "M30"])
-    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return dest
+    return write_panel_excellon(holes, (), output_path)
