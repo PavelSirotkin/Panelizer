@@ -173,7 +173,7 @@ def _draw_primitive(
             seg_arc = (
                 arc_centers[i] if arc_centers is not None and i < len(arc_centers) else None
             )
-            if seg_arc is None:
+            if seg_arc is None or seg_arc[1][0] is None or seg_arc[1][1] is None:
                 if first:
                     path.moveTo(x1, y1)
                     first = False

@@ -10,10 +10,13 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from gerbonara import GerberFile
+from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
 from PySide6.QtCore import QPoint, Qt
 from pytestqt.qtbot import QtBot
 
+from panelizer.gerber_io import GerberSource
+from panelizer.render import CellRenderer
 from panelizer.ui.main_window import MainWindow
 from version import VERSION
 
@@ -114,6 +117,31 @@ def test_grid_controls_and_cell_toggle_and_export(qtbot: QtBot, tmp_path: Path) 
     assert len(win.model.selected) == 6
     qtbot.mouseClick(win.deselect_btn, Qt.MouseButton.LeftButton)
     assert len(win.model.selected) == 0
+
+
+def test_render_arc_region_with_none_sentinel() -> None:
+    reg = go.Region(
+        outline=[(1.0, 0.0), (5.0, 0.0), (3.0, 2.0)],
+        arc_centers=[(False, (3.0, 0.0)), None, (None, (None, None))],
+        polarity_dark=True,
+        unit=MM,
+    )
+    src = GerberSource(
+        path=Path("mem_arc_region.gbr"),
+        name="mem_arc_region.gbr",
+        gerber=GerberFile(objects=[reg], import_settings=None),
+        width_mm=6.0,
+        height_mm=3.0,
+    )
+    renderer = CellRenderer()
+    img_norm = renderer.render(
+        src, mirror_x=False, negative=False, negative_margin_mm=0.0, max_px=128
+    )
+    img_neg = renderer.render(
+        src, mirror_x=True, negative=True, negative_margin_mm=1.0, max_px=128
+    )
+    assert not img_norm.isNull()
+    assert not img_neg.isNull()
 
 
 def test_main_smoke_exits_zero() -> None:
