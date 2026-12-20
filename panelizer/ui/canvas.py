@@ -1,0 +1,317 @@
+"""Рабочее поле: сетка ячеек, рендер Gerber, выделение, зум и панорамирование."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QResizeEvent,
+    QWheelEvent,
+)
+from PySide6.QtWidgets import QWidget
+
+from panelizer.model import CellPlacement, PanelLayout, PanelModel
+from panelizer.render import CellRenderer
+
+__all__ = ["PanelCanvas"]
+
+_BG_COLOR = QColor("#202328")
+_GRID_BG_COLOR = QColor("#2a2f36")
+_EMPTY_FILL = QColor("#2e343d")
+_EMPTY_BORDER = QColor("#4f5866")
+_OCCUPIED_BORDER = QColor("#738296")
+_SELECT_FILL = QColor(45, 136, 255, 72)
+_SELECT_BORDER = QColor("#4da3ff")
+_HOVER_BORDER = QColor("#f0c674")
+_BADGE_BG = QColor(15, 20, 26, 205)
+_BADGE_TEXT = QColor("#e6edf3")
+_EMPTY_TEXT = QColor("#7f8998")
+
+_FIT_PADDING_PX = 24.0
+_MIN_ZOOM = 0.05
+_MAX_ZOOM = 40.0
+
+
+class PanelCanvas(QWidget):
+    """Интерактивное прямоугольное поле панели."""
+
+    selection_changed = Signal()
+    cell_hovered = Signal(int, int)
+
+    def __init__(self, model: PanelModel, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.model = model
+        self.renderer = CellRenderer()
+        self.setMinimumSize(420, 280)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self._scale = 1.0  # пикселей на 1 мм
+        self._pan = QPointF(0.0, 0.0)
+        self._auto_fitted = False
+
+        self._drag_select_active = False
+        self._drag_select_target = True
+        self._drag_visited: set[tuple[int, int]] = set()
+
+        self._panning = False
+        self._pan_last = QPointF()
+
+        self._hovered: tuple[int, int] | None = None
+
+    def fit_view(self) -> None:
+        """Вписать всю сетку в текущие размеры поля."""
+        layout = self.model.compute_display_layout()
+        if layout.panel_width_mm <= 0.0 or layout.panel_height_mm <= 0.0:
+            self._scale = 1.0
+            self._pan = QPointF(0.0, 0.0)
+            self.update()
+            return
+
+        avail_w = max(40.0, self.width() - 2.0 * _FIT_PADDING_PX)
+        avail_h = max(40.0, self.height() - 2.0 * _FIT_PADDING_PX)
+        self._scale = max(
+            _MIN_ZOOM,
+            min(
+                _MAX_ZOOM,
+                min(avail_w / layout.panel_width_mm, avail_h / layout.panel_height_mm),
+            ),
+        )
+        draw_w = layout.panel_width_mm * self._scale
+        draw_h = layout.panel_height_mm * self._scale
+        self._pan = QPointF((self.width() - draw_w) / 2.0, (self.height() - draw_h) / 2.0)
+        self._auto_fitted = True
+        self.update()
+
+    def _world_to_screen_rect(
+        self,
+        layout: PanelLayout,
+        x_mm: float,
+        y_mm: float,
+        w_mm: float,
+        h_mm: float,
+    ) -> QRectF:
+        sx = self._pan.x() + x_mm * self._scale
+        # В Gerber Y идёт вверх, на экране — вниз.
+        top_mm = layout.panel_height_mm - (y_mm + h_mm)
+        sy = self._pan.y() + top_mm * self._scale
+        return QRectF(sx, sy, w_mm * self._scale, h_mm * self._scale)
+
+    def _cell_at_pos(self, pos: QPointF) -> tuple[int, int] | None:
+        layout = self.model.compute_display_layout()
+        for pl in layout.placements:
+            rect = self._world_to_screen_rect(
+                layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
+            )
+            if rect.contains(pos):
+                return (pl.row, pl.col)
+        return None
+
+    def cell_screen_rect(self, row: int, col: int) -> QRectF | None:
+        """Вернуть прямоугольник ячейки в координатах виджета (для тестов и наведения)."""
+        layout = self.model.compute_display_layout()
+        for pl in layout.placements:
+            if pl.row == row and pl.col == col:
+                return self._world_to_screen_rect(
+                    layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
+                )
+        return None
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if not self._auto_fitted:
+            self.fit_view()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), _BG_COLOR)
+
+        layout = self.model.compute_display_layout()
+        panel_rect = self._world_to_screen_rect(
+            layout, 0.0, 0.0, layout.panel_width_mm, layout.panel_height_mm
+        )
+        painter.setPen(QPen(QColor("#3c444f"), 1.0))
+        painter.setBrush(_GRID_BG_COLOR)
+        painter.drawRect(panel_rect.adjusted(-4.0, -4.0, 4.0, 4.0))
+
+        for pl in layout.placements:
+            self._paint_cell(painter, layout, pl)
+
+        painter.end()
+
+    def _paint_cell(self, painter: QPainter, layout: PanelLayout, pl: CellPlacement) -> None:
+        cell_rect = self._world_to_screen_rect(
+            layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
+        )
+        cell = pl.cell
+        is_selected = (pl.row, pl.col) in self.model.selected
+        is_hovered = self._hovered == (pl.row, pl.col)
+
+        if cell.source is None:
+            painter.setBrush(_EMPTY_FILL)
+            painter.setPen(QPen(_EMPTY_BORDER, 1.0, Qt.PenStyle.DashLine))
+            painter.drawRect(cell_rect)
+            if cell_rect.width() >= 36.0 and cell_rect.height() >= 24.0:
+                font = QFont(self.font())
+                font.setPointSize(max(7, min(11, int(cell_rect.height() / 6))))
+                painter.setFont(font)
+                painter.setPen(_EMPTY_TEXT)
+                painter.drawText(
+                    cell_rect, Qt.AlignmentFlag.AlignCenter, f"{pl.row + 1},{pl.col + 1}"
+                )
+        else:
+            painter.setBrush(QColor("#232930"))
+            painter.setPen(QPen(_OCCUPIED_BORDER, 1.0))
+            painter.drawRect(cell_rect)
+
+            content_rect = self._world_to_screen_rect(
+                layout,
+                pl.content_x_mm,
+                pl.content_y_mm,
+                pl.content_w_mm,
+                pl.content_h_mm,
+            )
+            image = self.renderer.render(
+                cell.source,
+                mirror_x=cell.mirror_x,
+                negative=cell.negative,
+                negative_margin_mm=cell.negative_margin_mm,
+            )
+            painter.drawImage(content_rect, image)
+
+            flags: list[str] = []
+            if cell.negative:
+                flags.append("НЕГ")
+            if cell.mirror_x:
+                flags.append("ЗЕРК")
+            if flags and cell_rect.width() >= 48.0 and cell_rect.height() >= 28.0:
+                badge = " · ".join(flags)
+                font = QFont(self.font())
+                font.setPointSize(8)
+                font.setBold(True)
+                painter.setFont(font)
+                metrics = painter.fontMetrics()
+                bw = metrics.horizontalAdvance(badge) + 10.0
+                bh = metrics.height() + 4.0
+                brect = QRectF(cell_rect.left() + 4.0, cell_rect.top() + 4.0, bw, bh)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(_BADGE_BG)
+                painter.drawRoundedRect(brect, 3.0, 3.0)
+                painter.setPen(_BADGE_TEXT)
+                painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge)
+
+        if is_selected:
+            painter.setBrush(_SELECT_FILL)
+            painter.setPen(QPen(_SELECT_BORDER, 2.5))
+            painter.drawRect(cell_rect)
+        elif is_hovered:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(_HOVER_BORDER, 1.5))
+            painter.drawRect(cell_rect)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit = self._cell_at_pos(pos)
+            if hit is not None:
+                row, col = hit
+                target = self.model.toggle_select(row, col)
+                self._drag_select_active = True
+                self._drag_select_target = target
+                self._drag_visited = {hit}
+                self.selection_changed.emit()
+                self.update()
+                event.accept()
+                return
+        elif event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            self._panning = True
+            self._pan_last = pos
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+        if self._panning:
+            delta = pos - self._pan_last
+            self._pan_last = pos
+            self._pan += delta
+            self.update()
+            event.accept()
+            return
+
+        hit = self._cell_at_pos(pos)
+        if hit != self._hovered:
+            self._hovered = hit
+            if hit is None:
+                self.cell_hovered.emit(-1, -1)
+            else:
+                self.cell_hovered.emit(hit[0], hit[1])
+            self.update()
+
+        if self._drag_select_active and hit is not None and hit not in self._drag_visited:
+            self._drag_visited.add(hit)
+            self.model.set_selected(hit[0], hit[1], self._drag_select_target)
+            self.selection_changed.emit()
+            self.update()
+            event.accept()
+            return
+
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_select_active:
+            self._drag_select_active = False
+            self._drag_visited.clear()
+            event.accept()
+            return
+        if (
+            event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton)
+            and self._panning
+        ):
+            self._panning = False
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit = self._cell_at_pos(event.position())
+            if hit is None:
+                self.fit_view()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y()
+        if delta == 0:
+            super().wheelEvent(event)
+            return
+        factor = 1.15 if delta > 0 else 1.0 / 1.15
+        new_scale = max(_MIN_ZOOM, min(_MAX_ZOOM, self._scale * factor))
+        if abs(new_scale - self._scale) < 1e-9:
+            return
+        cursor = event.position()
+        ratio = new_scale / self._scale
+        self._pan = cursor - (cursor - self._pan) * ratio
+        self._scale = new_scale
+        self._auto_fitted = True
+        self.update()
+        event.accept()
+
+    def leaveEvent(self, event: object) -> None:
+        del event
+        if self._hovered is not None:
+            self._hovered = None
+            self.cell_hovered.emit(-1, -1)
+            self.update()
