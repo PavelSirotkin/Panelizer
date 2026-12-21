@@ -1,10 +1,11 @@
-"""Модель панели: сетка ячеек, раскладка, выделение и экспорт."""
+"""Модель панели: сетка ячеек с рекурсивным разбиением, раскладка, выделение и экспорт."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from gerbonara import GerberFile
 
@@ -25,18 +26,67 @@ from .gerber_io import (
 
 __all__ = [
     "DEFAULT_EMPTY_CELL_MM",
+    "CellId",
+    "CellPath",
     "CellPlacement",
     "CellState",
     "PanelLayout",
     "PanelModel",
+    "SplitAxis",
+    "SplitNode",
+    "format_cell_label",
+    "make_cell_id",
+    "parse_cell_id",
 ]
 
 DEFAULT_EMPTY_CELL_MM = 50.0
 
+CellPath = tuple[int, ...]
+CellId = tuple[int, int] | tuple[int, int, CellPath]
+SplitAxis = Literal["horizontal", "vertical"]
+
+
+def make_cell_id(row: int, col: int, path: CellPath = ()) -> CellId:
+    """Сформировать идентификатор листа; для неразбитых ячеек сохраняет (row, col)."""
+    if not path:
+        return (row, col)
+    return (row, col, path)
+
+
+def parse_cell_id(cid: CellId) -> tuple[int, int, CellPath]:
+    """Разобрать идентификатор ячейки в (row, col, path)."""
+    if len(cid) == 2:
+        return cid[0], cid[1], ()
+    return cid[0], cid[1], cid[2]
+
+
+def format_cell_label(cid: CellId, *, separator: str = ", ") -> str:
+    """Человекочитаемый номер ячейки (1-based) для интерфейса."""
+    row, col, path = parse_cell_id(cid)
+    base = f"{row + 1}{separator}{col + 1}"
+    if not path:
+        return base
+    suffix = ".".join(str(bit + 1) for bit in path)
+    return f"{base}·{suffix}"
+
+
+@dataclass(slots=True)
+class SplitNode:
+    """Узел двоичного дерева разбиения ячейки.
+
+    axis == "horizontal": разрез горизонтальной линией (first — верх, second — низ).
+    axis == "vertical":   разрез вертикальной линией (first — лево, second — право).
+    None в ветке означает конечный лист.
+    """
+
+    axis: SplitAxis
+    first: SplitNode | None = None
+    second: SplitNode | None = None
+
 
 @dataclass(slots=True)
 class CellState:
-    """Содержимое и флаги преобразования одной ячейки сетки."""
+    """Содержимое и флаги преобразования одной ячейки (или подъячейки)."""
 
     source: GerberSource | None = None
     drill: DrillSource | None = None
@@ -69,7 +119,7 @@ class CellState:
 
 @dataclass(frozen=True, slots=True)
 class CellPlacement:
-    """Вычисленное положение ячейки и её содержимого в миллиметрах."""
+    """Вычисленное положение листа и его содержимого в миллиметрах."""
 
     row: int
     col: int
@@ -82,6 +132,11 @@ class CellPlacement:
     content_y_mm: float
     content_w_mm: float
     content_h_mm: float
+    path: CellPath = ()
+
+    @property
+    def cell_id(self) -> CellId:
+        return make_cell_id(self.row, self.col, self.path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +185,7 @@ def _apply_fiducials(layout: PanelLayout) -> PanelLayout:
             content_y_mm=pl.content_y_mm + margin,
             content_w_mm=pl.content_w_mm,
             content_h_mm=pl.content_h_mm,
+            path=pl.path,
         )
         for pl in layout.placements
     )
@@ -147,28 +203,296 @@ def _apply_fiducials(layout: PanelLayout) -> PanelLayout:
     )
 
 
-def _build_layout(
-    rows: list[int],
-    cols: list[int],
+def _walk_leaves(row: int, col: int, node: SplitNode | None, path: CellPath) -> list[CellId]:
+    if node is None:
+        return [make_cell_id(row, col, path)]
+    return _walk_leaves(row, col, node.first, (*path, 0)) + _walk_leaves(
+        row, col, node.second, (*path, 1)
+    )
+
+
+def _has_occupied(
+    row: int,
+    col: int,
+    node: SplitNode | None,
+    path: CellPath,
+    cells: dict[CellId, CellState],
+) -> bool:
+    if node is None:
+        cell = cells.get(make_cell_id(row, col, path))
+        return cell is not None and not cell.is_empty
+    return _has_occupied(row, col, node.first, (*path, 0), cells) or _has_occupied(
+        row, col, node.second, (*path, 1), cells
+    )
+
+
+def _measure_export(
+    row: int,
+    col: int,
+    node: SplitNode | None,
+    path: CellPath,
+    cells: dict[CellId, CellState],
+    gap_x_mm: float,
+    gap_y_mm: float,
+) -> tuple[float, float]:
+    if node is None:
+        cell = cells.get(make_cell_id(row, col, path))
+        if cell is None or cell.is_empty:
+            return (0.0, 0.0)
+        return (cell.effective_width_mm, cell.effective_height_mm)
+
+    w1, h1 = _measure_export(row, col, node.first, (*path, 0), cells, gap_x_mm, gap_y_mm)
+    w2, h2 = _measure_export(row, col, node.second, (*path, 1), cells, gap_x_mm, gap_y_mm)
+    has1 = w1 > 0.0 or h1 > 0.0
+    has2 = w2 > 0.0 or h2 > 0.0
+    if not has1 and not has2:
+        return (0.0, 0.0)
+    if has1 and not has2:
+        return (w1, h1)
+    if has2 and not has1:
+        return (w2, h2)
+    if node.axis == "horizontal":
+        return (max(w1, w2), h1 + gap_y_mm + h2)
+    return (w1 + gap_x_mm + w2, max(h1, h2))
+
+
+def _place_export(
+    row: int,
+    col: int,
+    node: SplitNode | None,
+    path: CellPath,
+    box_x: float,
+    box_y: float,
+    box_w: float,
+    box_h: float,
+    cells: dict[CellId, CellState],
+    gap_x_mm: float,
+    gap_y_mm: float,
+    out: list[CellPlacement],
+) -> None:
+    if node is None:
+        cell = cells.get(make_cell_id(row, col, path), CellState())
+        if path and cell.is_empty:
+            return
+        content_w = cell.effective_width_mm
+        content_h = cell.effective_height_mm
+        content_x = box_x + (box_w - content_w) / 2.0
+        content_y = box_y + (box_h - content_h) / 2.0
+        out.append(
+            CellPlacement(
+                row=row,
+                col=col,
+                cell=cell,
+                cell_x_mm=box_x,
+                cell_y_mm=box_y,
+                cell_w_mm=box_w,
+                cell_h_mm=box_h,
+                content_x_mm=content_x,
+                content_y_mm=content_y,
+                content_w_mm=content_w,
+                content_h_mm=content_h,
+                path=path,
+            )
+        )
+        return
+
+    w1, h1 = _measure_export(row, col, node.first, (*path, 0), cells, gap_x_mm, gap_y_mm)
+    w2, h2 = _measure_export(row, col, node.second, (*path, 1), cells, gap_x_mm, gap_y_mm)
+    has1 = w1 > 0.0 or h1 > 0.0
+    has2 = w2 > 0.0 or h2 > 0.0
+    if not has1 and not has2:
+        return
+    if has1 and not has2:
+        _place_export(
+            row, col, node.first, (*path, 0), box_x, box_y, box_w, box_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+        return
+    if has2 and not has1:
+        _place_export(
+            row, col, node.second, (*path, 1), box_x, box_y, box_w, box_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+        return
+
+    if node.axis == "horizontal":
+        nat_w = max(w1, w2)
+        nat_h = h1 + gap_y_mm + h2
+        inner_x = box_x + (box_w - nat_w) / 2.0
+        inner_y = box_y + (box_h - nat_h) / 2.0
+        # В Gerber Y идёт вверх: second (низ) — снизу, first (верх) — сверху.
+        _place_export(
+            row, col, node.second, (*path, 1), inner_x, inner_y, nat_w, h2,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+        _place_export(
+            row, col, node.first, (*path, 0), inner_x, inner_y + h2 + gap_y_mm, nat_w, h1,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+    else:
+        nat_w = w1 + gap_x_mm + w2
+        nat_h = max(h1, h2)
+        inner_x = box_x + (box_w - nat_w) / 2.0
+        inner_y = box_y + (box_h - nat_h) / 2.0
+        _place_export(
+            row, col, node.first, (*path, 0), inner_x, inner_y, w1, nat_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+        _place_export(
+            row, col, node.second, (*path, 1), inner_x + w1 + gap_x_mm, inner_y, w2, nat_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+
+
+def _measure_display(
+    row: int,
+    col: int,
+    node: SplitNode | None,
+    path: CellPath,
+    cells: dict[CellId, CellState],
+    gap_x_mm: float,
+    gap_y_mm: float,
+) -> tuple[float, float]:
+    if node is None:
+        cell = cells.get(make_cell_id(row, col, path))
+        if cell is None or cell.is_empty:
+            return (0.0, 0.0)
+        return (cell.effective_width_mm, cell.effective_height_mm)
+
+    w1, h1 = _measure_display(row, col, node.first, (*path, 0), cells, gap_x_mm, gap_y_mm)
+    w2, h2 = _measure_display(row, col, node.second, (*path, 1), cells, gap_x_mm, gap_y_mm)
+    has1 = w1 > 0.0 or h1 > 0.0
+    has2 = w2 > 0.0 or h2 > 0.0
+    if not has1 and not has2:
+        return (0.0, 0.0)
+    if node.axis == "horizontal":
+        if has1 and not has2:
+            return (w1, h1 + gap_y_mm + h1)
+        if has2 and not has1:
+            return (w2, h2 + gap_y_mm + h2)
+        return (max(w1, w2), h1 + gap_y_mm + h2)
+    if has1 and not has2:
+        return (w1 + gap_x_mm + w1, h1)
+    if has2 and not has1:
+        return (w2 + gap_x_mm + w2, h2)
+    return (w1 + gap_x_mm + w2, max(h1, h2))
+
+
+def _place_display(
+    row: int,
+    col: int,
+    node: SplitNode | None,
+    path: CellPath,
+    box_x: float,
+    box_y: float,
+    box_w: float,
+    box_h: float,
+    cells: dict[CellId, CellState],
+    gap_x_mm: float,
+    gap_y_mm: float,
+    out: list[CellPlacement],
+) -> None:
+    if node is None:
+        cell = cells.get(make_cell_id(row, col, path), CellState())
+        content_w = cell.effective_width_mm
+        content_h = cell.effective_height_mm
+        content_x = box_x + (box_w - content_w) / 2.0
+        content_y = box_y + (box_h - content_h) / 2.0
+        out.append(
+            CellPlacement(
+                row=row,
+                col=col,
+                cell=cell,
+                cell_x_mm=box_x,
+                cell_y_mm=box_y,
+                cell_w_mm=box_w,
+                cell_h_mm=box_h,
+                content_x_mm=content_x,
+                content_y_mm=content_y,
+                content_w_mm=content_w,
+                content_h_mm=content_h,
+                path=path,
+            )
+        )
+        return
+
+    w1, h1 = _measure_display(row, col, node.first, (*path, 0), cells, gap_x_mm, gap_y_mm)
+    w2, h2 = _measure_display(row, col, node.second, (*path, 1), cells, gap_x_mm, gap_y_mm)
+    has1 = w1 > 0.0 or h1 > 0.0
+    has2 = w2 > 0.0 or h2 > 0.0
+
+    if node.axis == "horizontal":
+        avail_h = max(0.0, box_h - gap_y_mm)
+        if not has1 and not has2:
+            b1_h = b2_h = avail_h / 2.0
+            y2 = box_y
+            y1 = box_y + b2_h + gap_y_mm
+        else:
+            if has1 and not has2:
+                d1, d2 = h1, max(h1 * 0.65, 10.0)
+            elif has2 and not has1:
+                d1, d2 = max(h2 * 0.65, 10.0), h2
+            else:
+                d1, d2 = h1, h2
+            total_d = d1 + d2
+            if total_d <= avail_h + 1e-9:
+                pad = (avail_h - total_d) / 2.0
+                b1_h, b2_h = d1, d2
+                y2 = box_y + pad
+                y1 = y2 + b2_h + gap_y_mm
+            else:
+                scale = avail_h / total_d if total_d > 0.0 else 0.5
+                b1_h, b2_h = d1 * scale, d2 * scale
+                y2 = box_y
+                y1 = box_y + b2_h + gap_y_mm
+        _place_display(
+            row, col, node.second, (*path, 1), box_x, y2, box_w, b2_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+        _place_display(
+            row, col, node.first, (*path, 0), box_x, y1, box_w, b1_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+    else:
+        avail_w = max(0.0, box_w - gap_x_mm)
+        if not has1 and not has2:
+            b1_w = b2_w = avail_w / 2.0
+            x1 = box_x
+            x2 = box_x + b1_w + gap_x_mm
+        else:
+            if has1 and not has2:
+                d1, d2 = w1, max(w1 * 0.65, 10.0)
+            elif has2 and not has1:
+                d1, d2 = max(w2 * 0.65, 10.0), w2
+            else:
+                d1, d2 = w1, w2
+            total_d = d1 + d2
+            if total_d <= avail_w + 1e-9:
+                pad = (avail_w - total_d) / 2.0
+                b1_w, b2_w = d1, d2
+                x1 = box_x + pad
+                x2 = x1 + b1_w + gap_x_mm
+            else:
+                scale = avail_w / total_d if total_d > 0.0 else 0.5
+                b1_w, b2_w = d1 * scale, d2 * scale
+                x1 = box_x
+                x2 = box_x + b1_w + gap_x_mm
+        _place_display(
+            row, col, node.first, (*path, 0), x1, box_y, b1_w, box_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+        _place_display(
+            row, col, node.second, (*path, 1), x2, box_y, b2_w, box_h,
+            cells, gap_x_mm, gap_y_mm, out,
+        )
+
+
+def _compute_positions(
     col_widths: list[float],
     row_heights: list[float],
     gap_x_mm: float,
     gap_y_mm: float,
-    cells: dict[tuple[int, int], CellState],
-) -> PanelLayout:
-    if not rows or not cols:
-        return PanelLayout(
-            rows=0,
-            cols=0,
-            col_widths_mm=(),
-            row_heights_mm=(),
-            col_x_mm=(),
-            row_y_mm=(),
-            placements=(),
-            panel_width_mm=0.0,
-            panel_height_mm=0.0,
-        )
-
+) -> tuple[list[float], list[float], float, float]:
     col_x: list[float] = []
     cur_x = 0.0
     for idx, w in enumerate(col_widths):
@@ -179,54 +503,15 @@ def _build_layout(
     total_w = cur_x
 
     # Строка rows[0] — верхняя, rows[-1] — нижняя (y = 0 в Gerber).
-    row_y: list[float] = [0.0] * len(rows)
+    row_y: list[float] = [0.0] * len(row_heights)
     cur_y = 0.0
-    for idx in range(len(rows) - 1, -1, -1):
+    for idx in range(len(row_heights) - 1, -1, -1):
         row_y[idx] = cur_y
         cur_y += row_heights[idx]
         if idx > 0:
             cur_y += gap_y_mm
     total_h = cur_y
-
-    placements: list[CellPlacement] = []
-    for r_idx, r in enumerate(rows):
-        ch = row_heights[r_idx]
-        cy = row_y[r_idx]
-        for c_idx, c in enumerate(cols):
-            cw = col_widths[c_idx]
-            cx = col_x[c_idx]
-            cell = cells.get((r, c), CellState())
-            content_w = cell.effective_width_mm
-            content_h = cell.effective_height_mm
-            content_x = cx + (cw - content_w) / 2.0
-            content_y = cy + (ch - content_h) / 2.0
-            placements.append(
-                CellPlacement(
-                    row=r,
-                    col=c,
-                    cell=cell,
-                    cell_x_mm=cx,
-                    cell_y_mm=cy,
-                    cell_w_mm=cw,
-                    cell_h_mm=ch,
-                    content_x_mm=content_x,
-                    content_y_mm=content_y,
-                    content_w_mm=content_w,
-                    content_h_mm=content_h,
-                )
-            )
-
-    return PanelLayout(
-        rows=len(rows),
-        cols=len(cols),
-        col_widths_mm=tuple(col_widths),
-        row_heights_mm=tuple(row_heights),
-        col_x_mm=tuple(col_x),
-        row_y_mm=tuple(row_y),
-        placements=tuple(placements),
-        panel_width_mm=total_w,
-        panel_height_mm=total_h,
-    )
+    return col_x, row_y, total_w, total_h
 
 
 class PanelModel:
@@ -247,12 +532,20 @@ class PanelModel:
         self.cols: int = cols
         self.gap_x_mm: float = float(gap_x_mm)
         self.gap_y_mm: float = float(gap_y_mm)
-        self.cells: dict[tuple[int, int], CellState] = {}
-        self.selected: set[tuple[int, int]] = set()
+        self.splits: dict[tuple[int, int], SplitNode] = {}
+        self.cells: dict[CellId, CellState] = {}
+        self.selected: set[CellId] = set()
         self.source_cache: dict[Path, GerberSource] = {}
         self.drill_cache: dict[Path, DrillSource] = {}
         self.auto_fiducials: bool = False
         self.export_drill: bool = False
+
+    def all_leaf_ids(self) -> list[CellId]:
+        leaves: list[CellId] = []
+        for r in range(self.rows):
+            for c in range(self.cols):
+                leaves.extend(_walk_leaves(r, c, self.splits.get((r, c)), ()))
+        return leaves
 
     @property
     def has_drill(self) -> bool:
@@ -260,29 +553,61 @@ class PanelModel:
 
     @property
     def total_cells(self) -> int:
-        return self.rows * self.cols
+        return len(self.all_leaf_ids())
 
     @property
     def occupied_count(self) -> int:
-        return sum(1 for cell in self.cells.values() if not cell.is_empty)
+        return sum(
+            1
+            for cid in self.all_leaf_ids()
+            if cid in self.cells and not self.cells[cid].is_empty
+        )
 
     def _check_bounds(self, row: int, col: int) -> None:
         if not (0 <= row < self.rows and 0 <= col < self.cols):
             raise IndexError(f"ячейка ({row}, {col}) вне сетки {self.rows}x{self.cols}")
 
-    def cell_at(self, row: int, col: int) -> CellState:
+    def _resolve_node(self, row: int, col: int, path: CellPath) -> SplitNode | None:
+        node = self.splits.get((row, col))
+        for bit in path:
+            if node is None:
+                raise KeyError(f"подъячейка {make_cell_id(row, col, path)} не существует")
+            node = node.first if bit == 0 else node.second
+        return node
+
+    def _check_leaf_id(self, cid: CellId) -> tuple[int, int, CellPath]:
+        row, col, path = parse_cell_id(cid)
         self._check_bounds(row, col)
-        return self.cells.get((row, col), CellState())
+        if self._resolve_node(row, col, path) is not None:
+            raise ValueError(f"ячейка {cid} уже разбита")
+        return row, col, path
+
+    def cell_at_id(self, cid: CellId) -> CellState:
+        row, col, path = parse_cell_id(cid)
+        self._check_bounds(row, col)
+        return self.cells.get(make_cell_id(row, col, path), CellState())
+
+    def cell_at(self, row: int, col: int, path: CellPath = ()) -> CellState:
+        return self.cell_at_id(make_cell_id(row, col, path))
 
     def set_grid(self, rows: int, cols: int) -> None:
         if rows < 1 or cols < 1:
             raise ValueError("число строк и столбцов должно быть >= 1")
         self.rows = rows
         self.cols = cols
-        self.cells = {
-            pos: cell for pos, cell in self.cells.items() if pos[0] < rows and pos[1] < cols
+        self.splits = {
+            pos: node for pos, node in self.splits.items() if pos[0] < rows and pos[1] < cols
         }
-        self.selected = {pos for pos in self.selected if pos[0] < rows and pos[1] < cols}
+        self.cells = {
+            cid: cell
+            for cid, cell in self.cells.items()
+            if parse_cell_id(cid)[0] < rows and parse_cell_id(cid)[1] < cols
+        }
+        self.selected = {
+            cid
+            for cid in self.selected
+            if parse_cell_id(cid)[0] < rows and parse_cell_id(cid)[1] < cols
+        }
 
     def set_gaps(self, gap_x_mm: float, gap_y_mm: float) -> None:
         if gap_x_mm < 0.0 or gap_y_mm < 0.0:
@@ -296,25 +621,95 @@ class PanelModel:
     def set_export_drill(self, enabled: bool) -> None:
         self.export_drill = bool(enabled)
 
-    def toggle_select(self, row: int, col: int) -> bool:
+    def split_cell(self, cid: CellId, axis: SplitAxis) -> tuple[CellId, CellId]:
+        """Разбить лист по горизонтали (верх/низ) или вертикали (лево|право)."""
+        row, col, path = self._check_leaf_id(cid)
+        new_node = SplitNode(axis=axis)
+        if not path:
+            self.splits[(row, col)] = new_node
+        else:
+            parent = self._resolve_node(row, col, path[:-1])
+            assert parent is not None
+            if path[-1] == 0:
+                parent.first = new_node
+            else:
+                parent.second = new_node
+
+        canon_id = make_cell_id(row, col, path)
+        child0 = make_cell_id(row, col, (*path, 0))
+        child1 = make_cell_id(row, col, (*path, 1))
+        existing = self.cells.pop(canon_id, None)
+        if existing is not None:
+            self.cells[child0] = existing
+        self.selected.discard(canon_id)
+        return child0, child1
+
+    def merge_cell(self, cid: CellId) -> CellId:
+        """Объединить родительский разрез, полностью очистив обе половины."""
+        row, col, path = parse_cell_id(cid)
         self._check_bounds(row, col)
-        pos = (row, col)
-        if pos in self.selected:
-            self.selected.remove(pos)
+        if not path:
+            raise ValueError("ячейка не разбита")
+        parent_path = path[:-1]
+        if not parent_path:
+            if (row, col) not in self.splits:
+                raise ValueError("ячейка не разбита")
+            del self.splits[(row, col)]
+        else:
+            grandparent = self._resolve_node(row, col, parent_path[:-1])
+            if grandparent is None:
+                raise ValueError("родительский разрез не найден")
+            if parent_path[-1] == 0:
+                grandparent.first = None
+            else:
+                grandparent.second = None
+
+        prefix_len = len(parent_path)
+        self.cells = {
+            k: v
+            for k, v in self.cells.items()
+            if not (
+                parse_cell_id(k)[0] == row
+                and parse_cell_id(k)[1] == col
+                and parse_cell_id(k)[2][:prefix_len] == parent_path
+            )
+        }
+        self.selected = {
+            k
+            for k in self.selected
+            if not (
+                parse_cell_id(k)[0] == row
+                and parse_cell_id(k)[1] == col
+                and parse_cell_id(k)[2][:prefix_len] == parent_path
+            )
+        }
+        return make_cell_id(row, col, parent_path)
+
+    def toggle_select_id(self, cid: CellId) -> bool:
+        row, col, path = self._check_leaf_id(cid)
+        canon = make_cell_id(row, col, path)
+        if canon in self.selected:
+            self.selected.remove(canon)
             return False
-        self.selected.add(pos)
+        self.selected.add(canon)
         return True
 
-    def set_selected(self, row: int, col: int, state: bool) -> None:
-        self._check_bounds(row, col)
-        pos = (row, col)
+    def toggle_select(self, row: int, col: int, path: CellPath = ()) -> bool:
+        return self.toggle_select_id(make_cell_id(row, col, path))
+
+    def set_selected_id(self, cid: CellId, state: bool) -> None:
+        row, col, path = self._check_leaf_id(cid)
+        canon = make_cell_id(row, col, path)
         if state:
-            self.selected.add(pos)
+            self.selected.add(canon)
         else:
-            self.selected.discard(pos)
+            self.selected.discard(canon)
+
+    def set_selected(self, row: int, col: int, state: bool, path: CellPath = ()) -> None:
+        self.set_selected_id(make_cell_id(row, col, path), state)
 
     def select_all(self) -> None:
-        self.selected = {(r, c) for r in range(self.rows) for c in range(self.cols)}
+        self.selected = set(self.all_leaf_ids())
 
     def clear_selection(self) -> None:
         self.selected.clear()
@@ -345,8 +740,8 @@ class PanelModel:
         return drill
 
     def _selected_reference_bbox_mm(self) -> tuple[float, float, float, float] | None:
-        for pos in sorted(self.selected):
-            cell = self.cells.get(pos)
+        for cid in sorted(self.selected, key=lambda item: parse_cell_id(item)):
+            cell = self.cells.get(cid)
             if cell is not None and cell.source is not None:
                 s = cell.source
                 return (
@@ -368,19 +763,19 @@ class PanelModel:
                 file_path,
                 reference_bbox_mm=self._selected_reference_bbox_mm(),
             )
-            for pos in self.selected:
-                existing = self.cells.get(pos)
+            for cid in self.selected:
+                existing = self.cells.get(cid)
                 if existing is None:
-                    self.cells[pos] = CellState(drill=drill)
+                    self.cells[cid] = CellState(drill=drill)
                 else:
                     existing.drill = drill
             return drill
 
         source = self.load_source(file_path)
-        for pos in self.selected:
-            existing = self.cells.get(pos)
+        for cid in self.selected:
+            existing = self.cells.get(cid)
             if existing is None:
-                self.cells[pos] = CellState(source=source)
+                self.cells[cid] = CellState(source=source)
             else:
                 existing.source = source
         return source
@@ -419,11 +814,11 @@ class PanelModel:
             raise ValueError("отступ негатива не может быть отрицательным")
         count = 0
         margin = float(negative_margin_mm)
-        for pos in self.selected:
-            cell = self.cells.get(pos)
+        for cid in self.selected:
+            cell = self.cells.get(cid)
             if cell is None:
                 cell = CellState()
-                self.cells[pos] = cell
+                self.cells[cid] = cell
             cell.negative = negative
             cell.negative_margin_mm = margin
             cell.mirror_x = mirror_x
@@ -433,87 +828,99 @@ class PanelModel:
     def clear_selected(self) -> int:
         """Удалить содержимое и сбросить флаги у всех выбранных ячеек."""
         cleared = 0
-        for pos in self.selected:
-            if pos in self.cells:
-                if not self.cells[pos].is_empty:
+        for cid in self.selected:
+            if cid in self.cells:
+                if not self.cells[cid].is_empty:
                     cleared += 1
-                del self.cells[pos]
+                del self.cells[cid]
         return cleared
 
     def compute_export_layout(self) -> PanelLayout:
         """Раскладка для экспорта: пустые крайние строки и столбцы обрезаются."""
-        occupied = [pos for pos, cell in self.cells.items() if not cell.is_empty]
-        if not occupied:
-            return _build_layout([], [], [], [], self.gap_x_mm, self.gap_y_mm, self.cells)
+        occupied_slots = [
+            (r, c)
+            for r in range(self.rows)
+            for c in range(self.cols)
+            if _has_occupied(r, c, self.splits.get((r, c)), (), self.cells)
+        ]
+        if not occupied_slots:
+            return PanelLayout(
+                rows=0,
+                cols=0,
+                col_widths_mm=(),
+                row_heights_mm=(),
+                col_x_mm=(),
+                row_y_mm=(),
+                placements=(),
+                panel_width_mm=0.0,
+                panel_height_mm=0.0,
+            )
 
-        r_min = min(r for r, _ in occupied)
-        r_max = max(r for r, _ in occupied)
-        c_min = min(c for _, c in occupied)
-        c_max = max(c for _, c in occupied)
+        r_min = min(r for r, _ in occupied_slots)
+        r_max = max(r for r, _ in occupied_slots)
+        c_min = min(c for _, c in occupied_slots)
+        c_max = max(c for _, c in occupied_slots)
 
         rows = list(range(r_min, r_max + 1))
         cols = list(range(c_min, c_max + 1))
 
-        col_max_raw = [
-            max(
-                (
-                    self.cells[(r, c)].effective_width_mm
-                    for r in rows
-                    if (r, c) in self.cells and not self.cells[(r, c)].is_empty
-                ),
-                default=0.0,
-            )
-            for c in cols
-        ]
-        row_max_raw = [
-            max(
-                (
-                    self.cells[(r, c)].effective_height_mm
-                    for c in cols
-                    if (r, c) in self.cells and not self.cells[(r, c)].is_empty
-                ),
-                default=0.0,
+        sizes: dict[tuple[int, int], tuple[float, float]] = {
+            (r, c): _measure_export(
+                r, c, self.splits.get((r, c)), (), self.cells, self.gap_x_mm, self.gap_y_mm
             )
             for r in rows
-        ]
+            for c in cols
+        }
+        col_max_raw = [max((sizes[(r, c)][0] for r in rows), default=0.0) for c in cols]
+        row_max_raw = [max((sizes[(r, c)][1] for c in cols), default=0.0) for r in rows]
 
         fallback_w = max(col_max_raw, default=DEFAULT_EMPTY_CELL_MM)
         fallback_h = max(row_max_raw, default=DEFAULT_EMPTY_CELL_MM)
         col_widths = [w if w > 0.0 else fallback_w for w in col_max_raw]
         row_heights = [h if h > 0.0 else fallback_h for h in row_max_raw]
 
-        layout = _build_layout(
-            rows, cols, col_widths, row_heights, self.gap_x_mm, self.gap_y_mm, self.cells
+        col_x, row_y, total_w, total_h = _compute_positions(
+            col_widths, row_heights, self.gap_x_mm, self.gap_y_mm
+        )
+        placements: list[CellPlacement] = []
+        for r_idx, r in enumerate(rows):
+            ch = row_heights[r_idx]
+            cy = row_y[r_idx]
+            for c_idx, c in enumerate(cols):
+                cw = col_widths[c_idx]
+                cx = col_x[c_idx]
+                _place_export(
+                    r, c, self.splits.get((r, c)), (), cx, cy, cw, ch,
+                    self.cells, self.gap_x_mm, self.gap_y_mm, placements,
+                )
+
+        layout = PanelLayout(
+            rows=len(rows),
+            cols=len(cols),
+            col_widths_mm=tuple(col_widths),
+            row_heights_mm=tuple(row_heights),
+            col_x_mm=tuple(col_x),
+            row_y_mm=tuple(row_y),
+            placements=tuple(placements),
+            panel_width_mm=total_w,
+            panel_height_mm=total_h,
         )
         return _apply_fiducials(layout) if self.auto_fiducials else layout
 
     def compute_display_layout(self) -> PanelLayout:
-        """Раскладка для рабочего поля: видны и кликабельны все rows x cols ячеек."""
+        """Раскладка для рабочего поля: видны и кликабельны все листья."""
         rows = list(range(self.rows))
         cols = list(range(self.cols))
 
-        col_max_raw = [
-            max(
-                (
-                    self.cells[(r, c)].effective_width_mm
-                    for r in rows
-                    if (r, c) in self.cells and not self.cells[(r, c)].is_empty
-                ),
-                default=0.0,
-            )
-            for c in cols
-        ]
-        row_max_raw = [
-            max(
-                (
-                    self.cells[(r, c)].effective_height_mm
-                    for c in cols
-                    if (r, c) in self.cells and not self.cells[(r, c)].is_empty
-                ),
-                default=0.0,
+        sizes: dict[tuple[int, int], tuple[float, float]] = {
+            (r, c): _measure_display(
+                r, c, self.splits.get((r, c)), (), self.cells, self.gap_x_mm, self.gap_y_mm
             )
             for r in rows
-        ]
+            for c in cols
+        }
+        col_max_raw = [max((sizes[(r, c)][0] for r in rows), default=0.0) for c in cols]
+        row_max_raw = [max((sizes[(r, c)][1] for c in cols), default=0.0) for r in rows]
 
         non_zero_w = [w for w in col_max_raw if w > 0.0]
         non_zero_h = [h for h in row_max_raw if h > 0.0]
@@ -523,8 +930,31 @@ class PanelModel:
         col_widths = [w if w > 0.0 else fallback_w for w in col_max_raw]
         row_heights = [h if h > 0.0 else fallback_h for h in row_max_raw]
 
-        layout = _build_layout(
-            rows, cols, col_widths, row_heights, self.gap_x_mm, self.gap_y_mm, self.cells
+        col_x, row_y, total_w, total_h = _compute_positions(
+            col_widths, row_heights, self.gap_x_mm, self.gap_y_mm
+        )
+        placements: list[CellPlacement] = []
+        for r_idx, r in enumerate(rows):
+            ch = row_heights[r_idx]
+            cy = row_y[r_idx]
+            for c_idx, c in enumerate(cols):
+                cw = col_widths[c_idx]
+                cx = col_x[c_idx]
+                _place_display(
+                    r, c, self.splits.get((r, c)), (), cx, cy, cw, ch,
+                    self.cells, self.gap_x_mm, self.gap_y_mm, placements,
+                )
+
+        layout = PanelLayout(
+            rows=len(rows),
+            cols=len(cols),
+            col_widths_mm=tuple(col_widths),
+            row_heights_mm=tuple(row_heights),
+            col_x_mm=tuple(col_x),
+            row_y_mm=tuple(row_y),
+            placements=tuple(placements),
+            panel_width_mm=total_w,
+            panel_height_mm=total_h,
         )
         return _apply_fiducials(layout) if self.auto_fiducials else layout
 

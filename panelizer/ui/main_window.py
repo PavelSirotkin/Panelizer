@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from panelizer.gerber_io import DrillSource, GerberLoadError
-from panelizer.model import PanelModel
+from panelizer.model import CellId, PanelModel, format_cell_label, parse_cell_id
 from version import VERSION
 
 from .canvas import PanelCanvas
@@ -91,7 +91,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.model = PanelModel(rows=2, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
         self._last_dir: Path = Path.cwd()
-        self._hover_pos: tuple[int, int] | None = None
+        self._hover_id: CellId | None = None
 
         self.setWindowTitle(f"Panelizer {VERSION}")
         icon = _load_app_icon()
@@ -150,6 +150,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.canvas.selection_changed.connect(self._refresh_status)
+        self.canvas.layout_changed.connect(self._on_layout_changed)
         self.canvas.cell_hovered.connect(self._on_cell_hovered)
 
         QShortcut(QKeySequence.StandardKey.SelectAll, self, self._select_all)
@@ -315,6 +316,10 @@ class MainWindow(QMainWindow):
         self.canvas.fit_view()
         self._refresh_status()
 
+    def _on_layout_changed(self) -> None:
+        self.canvas.fit_view()
+        self._refresh_status()
+
     def _select_all(self) -> None:
         self.model.select_all()
         self.canvas.update()
@@ -467,24 +472,22 @@ class MainWindow(QMainWindow):
             self.hover_label.setText(f"Сохранено: {out_path.name} ({size_part})")
         return True
 
-    def _on_cell_hovered(self, row: int, col: int) -> None:
-        if row < 0 or col < 0:
-            self._hover_pos = None
-        else:
-            self._hover_pos = (row, col)
+    def _on_cell_hovered(self, cell_id: CellId | None) -> None:
+        self._hover_id = cell_id
         self._update_hover_label()
 
     def _update_hover_label(self) -> None:
-        if self._hover_pos is None:
+        if self._hover_id is None:
             self.hover_label.setText("")
             return
-        row, col = self._hover_pos
+        row, col, _ = parse_cell_id(self._hover_id)
         if not (0 <= row < self.model.rows and 0 <= col < self.model.cols):
             self.hover_label.setText("")
             return
-        cell = self.model.cell_at(row, col)
+        label = format_cell_label(self._hover_id)
+        cell = self.model.cell_at_id(self._hover_id)
         if cell.is_empty:
-            self.hover_label.setText(f"Ячейка [{row + 1}, {col + 1}]: пусто")
+            self.hover_label.setText(f"Ячейка [{label}]: пусто")
             return
         names: list[str] = []
         if cell.source is not None:
@@ -505,7 +508,7 @@ class MainWindow(QMainWindow):
             tags.append("Зеркало")
         tag_str = f"  [{' | '.join(tags)}]" if tags else ""
         self.hover_label.setText(
-            f"Ячейка [{row + 1}, {col + 1}]: {' + '.join(names)} "
+            f"Ячейка [{label}]: {' + '.join(names)} "
             f"({cell.effective_width_mm:.2f} × {cell.effective_height_mm:.2f} мм){tag_str}"
         )
 

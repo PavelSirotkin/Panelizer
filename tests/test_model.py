@@ -391,3 +391,150 @@ class TestLayoutComputation:
         model.export_gerber(out)
         assert out.exists()
         assert not out.with_suffix(".drl").exists()
+
+
+class TestCellSplitting:
+    def test_split_horizontal_and_layout_centering(self) -> None:
+        model = PanelModel(rows=1, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
+        big = _make_source("big.gbr", 100.0, 80.0)
+        small = _make_source("small.gbr", 40.0, 35.0)
+        model.cells[(0, 0)] = CellState(source=big)
+
+        top_id, bot_id = model.split_cell((0, 1), "horizontal")
+        assert model.total_cells == 3
+        model.cells[top_id] = CellState(source=small)
+        model.cells[bot_id] = CellState(source=small)
+        assert model.occupied_count == 3
+
+        exp = model.compute_export_layout()
+        # col0 = 100, col1 = 40, gap_x = 2 -> 142
+        # row0 = max(80, 35 + 2 + 35 = 72) = 80
+        assert exp.panel_width_mm == pytest.approx(142.0)
+        assert exp.panel_height_mm == pytest.approx(80.0)
+
+        by_id = {pl.cell_id: pl for pl in exp.placements}
+        p_top = by_id[top_id]
+        p_bot = by_id[bot_id]
+        # Блок 72 мм центрирован в 80 мм: снизу 4 мм, потом 35 мм, зазор 2 мм, сверху 35 мм
+        assert p_bot.content_x_mm == pytest.approx(102.0)
+        assert p_bot.content_y_mm == pytest.approx(4.0)
+        assert p_top.content_x_mm == pytest.approx(102.0)
+        assert p_top.content_y_mm == pytest.approx(41.0)
+
+    def test_split_vertical_expands_column_if_wider(self) -> None:
+        model = PanelModel(rows=1, cols=1, gap_x_mm=3.0, gap_y_mm=2.0)
+        model.cells[(0, 0)] = CellState(source=_make_source("a.gbr", 20.0, 10.0))
+
+        # При разбиении занятой ячейки её содержимое переезжает в первую подъячейку
+        left_id, right_id = model.split_cell((0, 0), "vertical")
+        assert not model.cell_at_id(left_id).is_empty
+        assert model.cell_at_id(right_id).is_empty
+
+        model.cells[right_id] = CellState(source=_make_source("b.gbr", 30.0, 14.0))
+        exp = model.compute_export_layout()
+        assert exp.panel_width_mm == pytest.approx(20.0 + 3.0 + 30.0)
+        assert exp.panel_height_mm == pytest.approx(14.0)
+        by_id = {pl.cell_id: pl for pl in exp.placements}
+        assert by_id[left_id].content_x_mm == pytest.approx(0.0)
+        assert by_id[left_id].content_y_mm == pytest.approx(2.0)
+        assert by_id[right_id].content_x_mm == pytest.approx(23.0)
+        assert by_id[right_id].content_y_mm == pytest.approx(0.0)
+
+    def test_recursive_split_and_merge_clears_both_halves(self) -> None:
+        model = PanelModel(rows=2, cols=2)
+        c_left, c_right = model.split_cell((0, 1), "vertical")
+        c_rt, c_rb = model.split_cell(c_right, "horizontal")
+        assert model.total_cells == 6  # 3 обычных + 3 подъячейки
+
+        a = _make_source("a.gbr", 10.0, 10.0)
+        model.cells[c_left] = CellState(source=a)
+        model.cells[c_rt] = CellState(source=a)
+        model.cells[c_rb] = CellState(source=a)
+        model.selected = {c_rt, c_rb, (1, 0)}
+
+        # Объединяем правую пару — обе очищаются, левая не тронута
+        merged_right = model.merge_cell(c_rt)
+        assert merged_right == c_right
+        assert model.total_cells == 5
+        assert model.cell_at_id(c_rt).is_empty
+        assert model.cell_at_id(c_rb).is_empty
+        assert not model.cell_at_id(c_left).is_empty
+        assert model.selected == {(1, 0)}
+
+        # Объединяем (0, 1) — очищается всё внутри (0, 1)
+        merged_root = model.merge_cell(c_left)
+        assert merged_root == (0, 1)
+        assert model.total_cells == 4
+        assert model.occupied_count == 0
+        assert (0, 1) not in model.splits
+
+        with pytest.raises(ValueError, match="не разбита"):
+            model.merge_cell((0, 1))
+
+    def test_grid_resize_drops_out_of_bounds_splits(self) -> None:
+        model = PanelModel(rows=2, cols=2)
+        model.split_cell((0, 0), "horizontal")
+        model.split_cell((1, 1), "vertical")
+        model.set_grid(1, 1)
+        assert (0, 0) in model.splits
+        assert (1, 1) not in model.splits
+        assert model.total_cells == 2
+
+    def test_export_split_panel_with_drill_and_fiducials(self, tmp_path: Path) -> None:
+        from gerbonara import ExcellonFile, GerberFile
+        from gerbonara.utils import MM
+
+        samples = Path(__file__).resolve().parent.parent / "samples" / "Altium"
+        big_gbr = samples / "Board_Copper_Signal_Top.gbr"
+        small_gbr = (
+            Path(__file__).resolve().parent.parent
+            / "samples"
+            / "SprintLayout"
+            / "motor ir2101_copper_top.gbr"
+        )
+        small_drl = (
+            Path(__file__).resolve().parent.parent
+            / "samples"
+            / "SprintLayout"
+            / "motor ir2101.DRL"
+        )
+
+        model = PanelModel(rows=1, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
+        model.set_auto_fiducials(True)
+        model.set_export_drill(True)
+        model.set_selected(0, 0, True)
+        model.load_file_to_selected(big_gbr)
+        model.clear_selection()
+
+        top_id, bot_id = model.split_cell((0, 1), "horizontal")
+        model.set_selected_id(top_id, True)
+        model.set_selected_id(bot_id, True)
+        model.load_files_to_selected([small_gbr, small_drl])
+        model.clear_selection()
+
+        exp = model.compute_export_layout()
+        assert {pl.cell_id for pl in exp.placements} == {(0, 0), top_id, bot_id}
+        gbr_out = tmp_path / "split.gbr"
+        drl_out = tmp_path / "split.drl"
+        model.export_gerber(gbr_out)
+        assert gbr_out.exists()
+        assert drl_out.exists()
+
+        gbb = GerberFile.open(str(gbr_out)).bounding_box(unit=MM)
+        assert gbb is not None
+        assert (gbb[1][0] - gbb[0][0]) == pytest.approx(exp.panel_width_mm, abs=0.02)
+        assert (gbb[1][1] - gbb[0][1]) == pytest.approx(exp.panel_height_mm, abs=0.02)
+
+        ex = ExcellonFile.open(str(drl_out))
+        # 2 * 64 отверстия плат + 4 авторепера
+        assert len(ex.objects) == 132
+
+    def test_display_layout_keeps_empty_split_half_clickable(self) -> None:
+        model = PanelModel(rows=1, cols=1, gap_x_mm=2.0, gap_y_mm=2.0)
+        top_id, bot_id = model.split_cell((0, 0), "horizontal")
+        model.cells[top_id] = CellState(source=_make_source("a.gbr", 40.0, 20.0))
+        disp = model.compute_display_layout()
+        by_id = {pl.cell_id: pl for pl in disp.placements}
+        assert top_id in by_id and bot_id in by_id
+        assert by_id[bot_id].cell_h_mm > 0.0
+        assert by_id[top_id].cell_y_mm > by_id[bot_id].cell_y_mm

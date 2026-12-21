@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
+    QContextMenuEvent,
     QFont,
     QMouseEvent,
     QPainter,
@@ -13,10 +14,19 @@ from PySide6.QtGui import (
     QResizeEvent,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QMenu, QWidget
 
 from panelizer.gerber_io import FIDUCIAL_DIAMETER_MM
-from panelizer.model import CellPlacement, PanelLayout, PanelModel
+from panelizer.model import (
+    CellId,
+    CellPath,
+    CellPlacement,
+    PanelLayout,
+    PanelModel,
+    format_cell_label,
+    make_cell_id,
+    parse_cell_id,
+)
 from panelizer.render import COPPER_COLOR, CellRenderer
 
 __all__ = ["PanelCanvas"]
@@ -45,13 +55,15 @@ _FIT_PADDING_PX = 36.0
 _MIN_ZOOM = 0.05
 _MAX_ZOOM = 40.0
 _DOT_SPACING_PX = 24
+_DRAG_PAN_THRESHOLD_PX = 4.0
 
 
 class PanelCanvas(QWidget):
     """Интерактивное прямоугольное поле панели."""
 
     selection_changed = Signal()
-    cell_hovered = Signal(int, int)
+    layout_changed = Signal()
+    cell_hovered = Signal(object)
 
     def __init__(self, model: PanelModel, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -65,14 +77,15 @@ class PanelCanvas(QWidget):
         self._pan = QPointF(0.0, 0.0)
         self._user_adjusted_view = False
 
-        self._drag_select_active = False
-        self._drag_select_target = True
-        self._drag_visited: set[tuple[int, int]] = set()
+        self._lmb_pressed = False
+        self._lmb_press_pos = QPointF()
+        self._lmb_last_pos = QPointF()
+        self._lmb_dragging = False
 
         self._panning = False
         self._pan_last = QPointF()
 
-        self._hovered: tuple[int, int] | None = None
+        self._hovered: CellId | None = None
 
     def fit_view(self) -> None:
         """Вписать всю сетку в текущие размеры поля."""
@@ -112,21 +125,27 @@ class PanelCanvas(QWidget):
         sy = self._pan.y() + top_mm * self._scale
         return QRectF(sx, sy, w_mm * self._scale, h_mm * self._scale)
 
-    def _cell_at_pos(self, pos: QPointF) -> tuple[int, int] | None:
+    def _cell_at_pos(self, pos: QPointF) -> CellId | None:
         layout = self.model.compute_display_layout()
         for pl in layout.placements:
             rect = self._world_to_screen_rect(
                 layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
             )
             if rect.contains(pos):
-                return (pl.row, pl.col)
+                return pl.cell_id
         return None
 
-    def cell_screen_rect(self, row: int, col: int) -> QRectF | None:
-        """Вернуть прямоугольник ячейки в координатах виджета (для тестов и наведения)."""
+    def cell_screen_rect(
+        self,
+        row: int,
+        col: int,
+        path: CellPath = (),
+    ) -> QRectF | None:
+        """Вернуть прямоугольник ячейки (или подъячейки) в координатах виджета."""
+        target = make_cell_id(row, col, path)
         layout = self.model.compute_display_layout()
         for pl in layout.placements:
-            if pl.row == row and pl.col == col:
+            if pl.cell_id == target:
                 return self._world_to_screen_rect(
                     layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
                 )
@@ -236,7 +255,7 @@ class PanelCanvas(QWidget):
             painter.restore()
 
     def _paint_hint(self, painter: QPainter) -> None:
-        text = "ЛКМ: выбор  ·  Колесо: зум  ·  ПКМ: сдвиг"
+        text = "ЛКМ: выбор / сдвиг  ·  ПКМ: разбить  ·  Колесо: зум"
         font = QFont(self.font())
         font.setPointSize(max(7, font.pointSize() - 1))
         painter.setFont(font)
@@ -275,8 +294,9 @@ class PanelCanvas(QWidget):
             layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
         )
         cell = pl.cell
-        is_selected = (pl.row, pl.col) in self.model.selected
-        is_hovered = self._hovered == (pl.row, pl.col)
+        cid = pl.cell_id
+        is_selected = cid in self.model.selected
+        is_hovered = self._hovered == cid
 
         if cell.is_empty:
             painter.setBrush(_EMPTY_HOVER_FILL if is_hovered else _EMPTY_FILL)
@@ -288,7 +308,9 @@ class PanelCanvas(QWidget):
                 painter.setFont(font)
                 painter.setPen(_EMPTY_TEXT)
                 painter.drawText(
-                    cell_rect, Qt.AlignmentFlag.AlignCenter, f"{pl.row + 1},{pl.col + 1}"
+                    cell_rect,
+                    Qt.AlignmentFlag.AlignCenter,
+                    format_cell_label(cid, separator=","),
                 )
         else:
             painter.setBrush(QColor("#181e26"))
@@ -346,18 +368,13 @@ class PanelCanvas(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         if event.button() == Qt.MouseButton.LeftButton:
-            hit = self._cell_at_pos(pos)
-            if hit is not None:
-                row, col = hit
-                target = self.model.toggle_select(row, col)
-                self._drag_select_active = True
-                self._drag_select_target = target
-                self._drag_visited = {hit}
-                self.selection_changed.emit()
-                self.update()
-                event.accept()
-                return
-        elif event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            self._lmb_pressed = True
+            self._lmb_press_pos = pos
+            self._lmb_last_pos = pos
+            self._lmb_dragging = False
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = True
             self._pan_last = pos
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -367,6 +384,22 @@ class PanelCanvas(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
+        if self._lmb_pressed:
+            if not self._lmb_dragging:
+                diff = pos - self._lmb_press_pos
+                if (diff.x() * diff.x() + diff.y() * diff.y()) ** 0.5 > _DRAG_PAN_THRESHOLD_PX:
+                    self._lmb_dragging = True
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self._lmb_dragging:
+                delta = pos - self._lmb_last_pos
+                self._lmb_last_pos = pos
+                self._pan += delta
+                self._user_adjusted_view = True
+                self.update()
+                event.accept()
+                return
+            self._lmb_last_pos = pos
+
         if self._panning:
             delta = pos - self._pan_last
             self._pan_last = pos
@@ -379,37 +412,65 @@ class PanelCanvas(QWidget):
         hit = self._cell_at_pos(pos)
         if hit != self._hovered:
             self._hovered = hit
-            if hit is None:
-                self.cell_hovered.emit(-1, -1)
-            else:
-                self.cell_hovered.emit(hit[0], hit[1])
+            self.cell_hovered.emit(hit)
             self.update()
-
-        if self._drag_select_active and hit is not None and hit not in self._drag_visited:
-            self._drag_visited.add(hit)
-            self.model.set_selected(hit[0], hit[1], self._drag_select_target)
-            self.selection_changed.emit()
-            self.update()
-            event.accept()
-            return
 
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._drag_select_active:
-            self._drag_select_active = False
-            self._drag_visited.clear()
+        if event.button() == Qt.MouseButton.LeftButton and self._lmb_pressed:
+            was_dragging = self._lmb_dragging
+            self._lmb_pressed = False
+            self._lmb_dragging = False
+            if was_dragging:
+                self.unsetCursor()
+            else:
+                hit = self._cell_at_pos(event.position())
+                if hit is not None:
+                    self.model.toggle_select_id(hit)
+                    self.selection_changed.emit()
+                    self.update()
             event.accept()
             return
-        if (
-            event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton)
-            and self._panning
-        ):
+        if event.button() == Qt.MouseButton.MiddleButton and self._panning:
             self._panning = False
             self.unsetCursor()
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        pos = QPointF(event.pos())
+        hit = self._cell_at_pos(pos)
+        if hit is None:
+            event.ignore()
+            return
+
+        menu = QMenu(self)
+        split_h = menu.addAction("Разбить: верх / низ")
+        split_v = menu.addAction("Разбить: лево | право")
+        _, _, path = parse_cell_id(hit)
+        merge_act = None
+        if path:
+            menu.addSeparator()
+            merge_act = menu.addAction("Объединить")
+
+        chosen = menu.exec(event.globalPos())
+        if chosen is None:
+            return
+        if chosen is split_h:
+            self.model.split_cell(hit, "horizontal")
+        elif chosen is split_v:
+            self.model.split_cell(hit, "vertical")
+        elif merge_act is not None and chosen is merge_act:
+            self.model.merge_cell(hit)
+        else:
+            return
+
+        self._hovered = None
+        self.cell_hovered.emit(None)
+        self.layout_changed.emit()
+        event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -441,5 +502,5 @@ class PanelCanvas(QWidget):
         del event
         if self._hovered is not None:
             self._hovered = None
-            self.cell_hovered.emit(-1, -1)
+            self.cell_hovered.emit(None)
             self.update()

@@ -13,8 +13,8 @@ import pytest
 from gerbonara import GerberFile
 from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
-from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from pytestqt.qtbot import QtBot
 
@@ -284,7 +284,7 @@ def test_simultaneous_gerber_and_excellon_load_and_export(
     assert cell.source is not None
     assert cell.drill is not None
 
-    win._on_cell_hovered(0, 0)
+    win._on_cell_hovered((0, 0))
     assert "Board_Copper_Signal_Top.gbr" in win.hover_label.text()
     assert "Board-RoundHoles.TXT" in win.hover_label.text()
     assert "136 отв." in win.hover_label.text()
@@ -366,6 +366,73 @@ def test_export_warns_when_drill_enabled_without_loaded_excellon(
     assert len(warnings_seen) == 3
     assert target_path.exists()
     assert target_path.with_suffix(".drl").exists()
+
+
+def test_lmb_drag_pans_without_toggling_selection(qtbot: QtBot) -> None:
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1120, 760)
+    win.show()
+    qtbot.waitExposed(win)
+
+    canvas = win.canvas
+    rect = canvas.cell_screen_rect(0, 0)
+    assert rect is not None
+    start = rect.center()
+    end = QPointF(start.x() + 60.0, start.y() + 40.0)
+    pan_before = QPointF(canvas._pan)
+
+    press = QMouseEvent(
+        QEvent.Type.MouseButtonPress, start, start, Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    move = QMouseEvent(
+        QEvent.Type.MouseMove, end, end, Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    release = QMouseEvent(
+        QEvent.Type.MouseButtonRelease, end, end, Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+    )
+    canvas.mousePressEvent(press)
+    canvas.mouseMoveEvent(move)
+    canvas.mouseReleaseEvent(release)
+
+    assert canvas._user_adjusted_view is True
+    assert abs((canvas._pan.x() - pan_before.x()) - 60.0) <= 1.0
+    assert abs((canvas._pan.y() - pan_before.y()) - 40.0) <= 1.0
+    assert win.model.selected == set()
+
+
+def test_split_and_merge_subcells_in_ui(qtbot: QtBot) -> None:
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1120, 760)
+    win.show()
+    qtbot.waitExposed(win)
+
+    top_id, bot_id = win.model.split_cell((0, 1), "horizontal")
+    win.canvas.layout_changed.emit()
+    assert "Занято: 0 / 5" in win.counts_label.text()
+
+    r_top = win.canvas.cell_screen_rect(0, 1, (0,))
+    r_bot = win.canvas.cell_screen_rect(0, 1, (1,))
+    assert r_top is not None and r_bot is not None
+    assert r_top.center().y() < r_bot.center().y()
+
+    pt_top = QPoint(int(r_top.center().x()), int(r_top.center().y()))
+    qtbot.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=pt_top)
+    assert top_id in win.model.selected
+    assert win.load_gerber_into_selected(SAMPLE_SMALL) is True
+    assert win.model.selected == set()
+
+    win._on_cell_hovered(top_id)
+    assert "1, 2·1" in win.hover_label.text()
+    win.canvas.repaint()
+
+    win.model.merge_cell(bot_id)
+    win.canvas.layout_changed.emit()
+    assert "Занято: 0 / 4" in win.counts_label.text()
 
 
 def test_main_smoke_exits_zero() -> None:

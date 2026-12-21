@@ -400,6 +400,31 @@ QToolTip {{
     color: {c.text};
     padding: 5px 8px;
 }}
+
+QMenu {{
+    background-color: {c.card};
+    border: 1px solid {c.border_hover};
+    border-radius: 8px;
+    padding: 5px;
+    color: {c.text};
+}}
+QMenu::item {{
+    padding: 6px 14px;
+    border-radius: 5px;
+    background: transparent;
+}}
+QMenu::item:selected {{
+    background-color: {c.accent};
+    color: #ffffff;
+}}
+QMenu::item:disabled {{
+    color: {c.disabled_text};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {c.border};
+    margin: 4px 8px;
+}}
 """
 
 
