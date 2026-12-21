@@ -9,12 +9,13 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
 from gerbonara import GerberFile
 from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from pytestqt.qtbot import QtBot
 
 from panelizer.gerber_io import FIDUCIAL_MARGIN_MM, GerberSource
@@ -302,6 +303,69 @@ def test_simultaneous_gerber_and_excellon_load_and_export(
     assert win.export_panel_to_file(out_only) is True
     assert out_only.exists()
     assert not out_only.with_suffix(".drl").exists()
+
+
+def test_export_warns_when_drill_enabled_without_loaded_excellon(
+    qtbot: QtBot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.model.set_selected(0, 0, True)
+    assert win.load_gerber_into_selected(SAMPLE_SMALL) is True
+    win.drill_cb.setChecked(True)
+
+    warnings_seen: list[str] = []
+    save_calls: list[str] = []
+
+    def fake_warning(
+        _parent: object, _title: str, text: str, *_args: object
+    ) -> QMessageBox.StandardButton:
+        warnings_seen.append(text)
+        return fake_warning_reply
+
+    def fake_save(*_args: object, **_kwargs: object) -> tuple[str, str]:
+        save_calls.append(str(target_path))
+        return str(target_path), "Файлы Gerber (*.gbr)"
+
+    monkeypatch.setattr(QMessageBox, "warning", fake_warning)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", fake_save)
+
+    # 1. Нет сверловки, нет автореперов, пользователь жмёт «Нет» -> диалог сохранения не открыт
+    fake_warning_reply = QMessageBox.StandardButton.No
+    target_path = tmp_path / "cancel.gbr"
+    win._on_export_panel()
+    assert len(warnings_seen) == 1
+    assert "Файл сверловки создан не будет" in warnings_seen[-1]
+    assert save_calls == []
+    assert not target_path.exists()
+
+    # 2. Нет сверловки, нет автореперов, пользователь жмёт «Да» -> сохранён только .gbr
+    fake_warning_reply = QMessageBox.StandardButton.Yes
+    target_path = tmp_path / "only_gbr.gbr"
+    win._on_export_panel()
+    assert len(warnings_seen) == 2
+    assert len(save_calls) == 1
+    assert target_path.exists()
+    assert not target_path.with_suffix(".drl").exists()
+
+    # 3. Нет сверловки, но включены автореперы -> предупреждение про «только автореперы»
+    win.fiducials_cb.setChecked(True)
+    target_path = tmp_path / "fids_only.gbr"
+    win._on_export_panel()
+    assert len(warnings_seen) == 3
+    assert "только автореперы" in warnings_seen[-1]
+    assert target_path.exists()
+    assert target_path.with_suffix(".drl").exists()
+
+    # 4. Загружена сверловка -> предупреждение не показывается
+    board_drl = ROOT / "samples" / "Altium" / "Board-RoundHoles.TXT"
+    win.model.set_selected(0, 0, True)
+    assert win.load_files_into_selected([board_drl]) is True
+    target_path = tmp_path / "with_drill.gbr"
+    win._on_export_panel()
+    assert len(warnings_seen) == 3
+    assert target_path.exists()
+    assert target_path.with_suffix(".drl").exists()
 
 
 def test_main_smoke_exits_zero() -> None:

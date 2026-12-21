@@ -397,9 +397,35 @@ class MainWindow(QMainWindow):
         self.canvas.fit_view()
         self._refresh_status()
 
+    def _confirm_export_drill(self) -> bool:
+        if not self.model.export_drill or self.model.has_drill:
+            return True
+        if self.model.auto_fiducials:
+            message = (
+                "Включена опция «Сверловка», но исходные файлы сверловки (Excellon) "
+                "не загружены.\nВ файл сверловки (.drl) попадут только автореперы.\n\n"
+                "Продолжить сохранение?"
+            )
+        else:
+            message = (
+                "Включена опция «Сверловка», но исходные файлы сверловки (Excellon) "
+                "не загружены.\nФайл сверловки создан не будет.\n\n"
+                "Сохранить только Gerber?"
+            )
+        reply = QMessageBox.warning(
+            self,
+            "Сверловка не загружена",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def _on_export_panel(self) -> None:
         if self.model.occupied_count == 0:
             QMessageBox.information(self, "Создать панель", "Панель пуста: загрузите Gerber.")
+            return
+        if not self._confirm_export_drill():
             return
 
         file_str, _ = QFileDialog.getSaveFileName(
