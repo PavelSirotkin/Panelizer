@@ -20,6 +20,8 @@ from gerbonara.cam import FileSettings as CamFileSettings
 from gerbonara.rs274x import FileSettings
 from gerbonara.utils import MM, Inch
 
+from .layers import LAYER_META, LayerId
+
 __all__ = [
     "EXPORT_SETTINGS",
     "FIDUCIAL_DIAMETER_MM",
@@ -33,6 +35,7 @@ __all__ = [
     "export_panel_gerber",
     "load_excellon_source",
     "load_gerber_source",
+    "merge_drill_sources",
     "mirror_object_x",
     "read_gerber_text",
     "transform_cell_drill",
@@ -563,41 +566,68 @@ def load_excellon_source(
     )
 
 
+def merge_drill_sources(sources: Sequence[DrillSource]) -> DrillSource:
+    """Объединить несколько файлов сверловки одной ячейки (отверстия + пазы)."""
+    if not sources:
+        raise ValueError("нет файлов сверловки для объединения")
+    if len(sources) == 1:
+        return sources[0]
+
+    holes: list[DrillHole] = []
+    slots: list[DrillSlot] = []
+    warns: list[str] = []
+    min_x = math.inf
+    min_y = math.inf
+    max_x = -math.inf
+    max_y = -math.inf
+
+    for src in sources:
+        holes.extend(src.holes)
+        slots.extend(src.slots)
+        warns.extend(src.warnings)
+        min_x = min(min_x, src.origin_x_mm)
+        min_y = min(min_y, src.origin_y_mm)
+        max_x = max(max_x, src.origin_x_mm + src.width_mm)
+        max_y = max(max_y, src.origin_y_mm + src.height_mm)
+
+    name = " + ".join(src.name for src in sources)
+    return DrillSource(
+        path=sources[0].path,
+        name=name,
+        holes=tuple(holes),
+        slots=tuple(slots),
+        origin_x_mm=float(min_x),
+        origin_y_mm=float(min_y),
+        width_mm=float(max(0.0, max_x - min_x)),
+        height_mm=float(max(0.0, max_y - min_y)),
+        warnings=tuple(warns),
+    )
+
+
 def transform_cell_drill(
     drill: DrillSource,
     *,
     ref_origin_x_mm: float,
     ref_origin_y_mm: float,
-    ref_width_mm: float,
-    mirror_x: bool,
-    negative: bool,
-    negative_margin_mm: float,
     offset_x_mm: float,
     offset_y_mm: float,
 ) -> tuple[list[DrillHole], list[DrillSlot]]:
-    """Перевести отверстия и пазы одной ячейки в координаты панели."""
-    if negative_margin_mm < 0.0:
-        raise ValueError("отступ негатива не может быть отрицательным")
-    margin = float(negative_margin_mm) if negative else 0.0
-
-    def _map_pt(x_mm: float, y_mm: float) -> tuple[float, float]:
-        nx = x_mm - ref_origin_x_mm
-        ny = y_mm - ref_origin_y_mm
-        if mirror_x:
-            nx = ref_width_mm - nx
-        nx += margin + offset_x_mm
-        ny += margin + offset_y_mm
-        return nx, ny
-
+    """Перевести отверстия и пазы одной ячейки в координаты панели (вид сверху)."""
+    dx = offset_x_mm - ref_origin_x_mm
+    dy = offset_y_mm - ref_origin_y_mm
     out_holes = [
-        DrillHole(x_mm=nx, y_mm=ny, diameter_mm=h.diameter_mm)
+        DrillHole(x_mm=h.x_mm + dx, y_mm=h.y_mm + dy, diameter_mm=h.diameter_mm)
         for h in drill.holes
-        for nx, ny in (_map_pt(h.x_mm, h.y_mm),)
     ]
     out_slots = [
-        DrillSlot(x1_mm=nx1, y1_mm=ny1, x2_mm=nx2, y2_mm=ny2, diameter_mm=s.diameter_mm)
+        DrillSlot(
+            x1_mm=s.x1_mm + dx,
+            y1_mm=s.y1_mm + dy,
+            x2_mm=s.x2_mm + dx,
+            y2_mm=s.y2_mm + dy,
+            diameter_mm=s.diameter_mm,
+        )
         for s in drill.slots
-        for (nx1, ny1), (nx2, ny2) in ((_map_pt(s.x1_mm, s.y1_mm), _map_pt(s.x2_mm, s.y2_mm)),)
     ]
     return out_holes, out_slots
 
@@ -814,36 +844,34 @@ def mirror_object_x(obj: Any, width_mm: float) -> list[Any]:
 def transform_cell_objects(
     source: GerberSource,
     *,
-    mirror_x: bool,
+    ref_origin_x_mm: float,
+    ref_origin_y_mm: float,
+    ref_width_mm: float,
+    ref_height_mm: float,
     negative: bool,
-    negative_margin_mm: float,
     offset_x_mm: float,
     offset_y_mm: float,
 ) -> list[Any]:
-    """Подготовить список объектов одной ячейки с учётом зеркала, негатива и смещения."""
-    if negative_margin_mm < 0.0:
-        raise ValueError("отступ негатива не может быть отрицательным")
+    """Подготовить объекты одного слоя ячейки в единой опорной рамке панели."""
+    shift_x = source.origin_x_mm - ref_origin_x_mm
+    shift_y = source.origin_y_mm - ref_origin_y_mm
 
     objects: list[Any] = []
-    if mirror_x:
-        for obj in source.gerber.objects:
-            objects.extend(mirror_object_x(obj, source.width_mm))
-    else:
-        for obj in source.gerber.objects:
-            objects.append(_to_mm(obj))
+    for obj in source.gerber.objects:
+        copied = _to_mm(obj)
+        if shift_x != 0.0 or shift_y != 0.0:
+            copied.offset(shift_x, shift_y, unit=MM)
+        objects.append(copied)
 
     if negative:
-        margin = float(negative_margin_mm)
         for obj in objects:
-            if margin != 0.0:
-                obj.offset(margin, margin, unit=MM)
             obj.polarity_dark = not bool(obj.polarity_dark)
 
         background = go.Region.from_rectangle(
             0.0,
             0.0,
-            source.width_mm + 2.0 * margin,
-            source.height_mm + 2.0 * margin,
+            ref_width_mm,
+            ref_height_mm,
             unit=MM,
         )
         background.polarity_dark = True
@@ -856,25 +884,53 @@ def transform_cell_objects(
     return objects
 
 
+def _inject_x2_header(raw_text: str, layer_id: LayerId, *, negative: bool) -> str:
+    meta = LAYER_META[layer_id]
+    polarity = "Negative" if negative else "Positive"
+    x2_lines = [
+        f"%TF.FileFunction,{meta.x2_function}*%",
+        f"%TF.FilePolarity,{polarity}*%",
+    ]
+    out: list[str] = []
+    inserted = False
+    for line in raw_text.splitlines():
+        if line.startswith(("%TF.FileFunction", "%TF.FilePolarity", "%TF.MD5")):
+            continue
+        if not inserted and line == "%MOMM*%":
+            out.extend(x2_lines)
+            inserted = True
+        out.append("G75*" if line == "G75" else line)
+    if not inserted:
+        out = [*x2_lines, *out]
+    return "\n".join(out) + "\n"
+
+
 def export_panel_gerber(
     placements: Iterable[Any],
     output_path: Path | str | None = None,
     *,
+    layer_id: LayerId,
+    negative: bool = False,
+    mirror_x: bool = False,
+    panel_width_mm: float = 0.0,
     fiducials: Sequence[tuple[float, float]] = (),
     fiducial_diameter_mm: float = FIDUCIAL_DIAMETER_MM,
 ) -> GerberFile:
-    """Собрать плоский RS-274X Gerber из размещённых ячеек и при необходимости сохранить."""
+    """Собрать плоский RS-274X Gerber для одного слоя панели с X2-атрибутами."""
     all_objects: list[Any] = []
     for placement in placements:
         cell = placement.cell
-        if cell.source is None:
+        source = cell.layer(layer_id)
+        if source is None:
             continue
         all_objects.extend(
             transform_cell_objects(
-                cell.source,
-                mirror_x=cell.mirror_x,
-                negative=cell.negative,
-                negative_margin_mm=cell.negative_margin_mm,
+                source,
+                ref_origin_x_mm=cell.origin_x_mm,
+                ref_origin_y_mm=cell.origin_y_mm,
+                ref_width_mm=cell.effective_width_mm,
+                ref_height_mm=cell.effective_height_mm,
+                negative=negative,
                 offset_x_mm=placement.content_x_mm,
                 offset_y_mm=placement.content_y_mm,
             )
@@ -893,6 +949,14 @@ def export_panel_gerber(
                 )
             )
 
+    if mirror_x:
+        if panel_width_mm <= 0.0:
+            raise ValueError("для зеркалирования панели требуется положительная ширина")
+        mirrored: list[Any] = []
+        for obj in all_objects:
+            mirrored.extend(mirror_object_x(obj, panel_width_mm))
+        all_objects = mirrored
+
     panel = GerberFile(objects=all_objects, import_settings=None)
     panel.dedup_apertures(EXPORT_SETTINGS)
 
@@ -900,9 +964,11 @@ def export_panel_gerber(
         dest = Path(output_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         raw = panel.write_to_bytes(settings=EXPORT_SETTINGS, drop_comments=True).decode("utf-8")
-        # В gerbonara 1.6.3 'G75' пишется без завершающей '*' — чиним по стандарту RS-274X.
-        fixed_lines = ["G75*" if line == "G75" else line for line in raw.splitlines()]
-        dest.write_text("\n".join(fixed_lines) + "\n", encoding="utf-8")
+        # В gerbonara 1.6.3 'G75' пишется без '*', плюс пишем корректные X2-атрибуты слоя.
+        dest.write_text(
+            _inject_x2_header(raw, layer_id, negative=negative),
+            encoding="utf-8",
+        )
 
     return panel
 

@@ -80,6 +80,9 @@ class _ModernProxyStyle(QProxyStyle):
         if element == QStyle.PrimitiveElement.PE_IndicatorCheckBox:
             self._draw_checkbox(option, painter)
             return
+        if element == QStyle.PrimitiveElement.PE_IndicatorRadioButton:
+            self._draw_radio(option, painter)
+            return
         if element in (
             QStyle.PrimitiveElement.PE_IndicatorSpinUp,
             QStyle.PrimitiveElement.PE_IndicatorSpinDown,
@@ -129,6 +132,35 @@ class _ModernProxyStyle(QProxyStyle):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(color))
         painter.drawPolygon(poly)
+        painter.restore()
+
+    def _draw_radio(self, option: Any, painter: QPainter) -> None:
+        c = self._colors
+        state = option.state
+        enabled = bool(state & QStyle.StateFlag.State_Enabled)
+        checked = bool(state & QStyle.StateFlag.State_On)
+        hovered = bool(state & QStyle.StateFlag.State_MouseOver)
+
+        if not enabled:
+            border = c.disabled_border
+            fill = c.disabled_bg
+        elif checked:
+            border = c.accent_hover if hovered else c.accent
+            fill = c.control
+        else:
+            border = c.accent if hovered else c.border_hover
+            fill = c.control_hover if hovered else c.control
+
+        rect = QRectF(option.rect).adjusted(1.5, 1.5, -1.5, -1.5)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(border), 1.5))
+        painter.setBrush(QColor(fill))
+        painter.drawEllipse(rect)
+        if checked:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(c.accent if enabled else c.disabled_text))
+            painter.drawEllipse(rect.adjusted(3.5, 3.5, -3.5, -3.5))
         painter.restore()
 
     def _draw_checkbox(self, option: Any, painter: QPainter) -> None:
@@ -424,6 +456,54 @@ QMenu::separator {{
     height: 1px;
     background-color: {c.border};
     margin: 4px 8px;
+}}
+
+QFrame#layerBar {{
+    background-color: {c.card};
+    border: 1px solid {c.border};
+    border-radius: 8px;
+}}
+
+QRadioButton {{
+    spacing: 6px;
+    color: {c.muted};
+    padding: 3px 8px;
+    border-radius: 6px;
+}}
+QRadioButton:hover {{
+    background-color: {c.control_hover};
+    color: {c.text};
+}}
+QRadioButton:checked {{
+    background-color: {c.accent_tint};
+    color: {c.text};
+    font-weight: 600;
+}}
+
+QComboBox {{
+    background-color: {c.control};
+    border: 1px solid {c.border};
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 26px;
+    color: {c.text};
+}}
+QComboBox:hover {{
+    border-color: {c.border_hover};
+}}
+QComboBox:focus {{
+    border-color: {c.accent};
+}}
+QComboBox QAbstractItemView {{
+    background-color: {c.card};
+    border: 1px solid {c.border_hover};
+    selection-background-color: {c.accent};
+    selection-color: #ffffff;
+    color: {c.text};
+}}
+
+QScrollArea {{
+    background: transparent;
 }}
 """
 

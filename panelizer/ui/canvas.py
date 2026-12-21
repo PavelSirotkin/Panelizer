@@ -17,6 +17,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QMenu, QWidget
 
 from panelizer.gerber_io import FIDUCIAL_DIAMETER_MM
+from panelizer.layers import LAYER_META
 from panelizer.model import (
     CellId,
     CellPath,
@@ -118,8 +119,11 @@ class PanelCanvas(QWidget):
         y_mm: float,
         w_mm: float,
         h_mm: float,
+        *,
+        mirror_x: bool = False,
     ) -> QRectF:
-        sx = self._pan.x() + x_mm * self._scale
+        disp_x = (layout.panel_width_mm - (x_mm + w_mm)) if mirror_x else x_mm
+        sx = self._pan.x() + disp_x * self._scale
         # В Gerber Y идёт вверх, на экране — вниз.
         top_mm = layout.panel_height_mm - (y_mm + h_mm)
         sy = self._pan.y() + top_mm * self._scale
@@ -127,9 +131,11 @@ class PanelCanvas(QWidget):
 
     def _cell_at_pos(self, pos: QPointF) -> CellId | None:
         layout = self.model.compute_display_layout()
+        mirror = self.model.settings_for().mirror_x
         for pl in layout.placements:
             rect = self._world_to_screen_rect(
-                layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
+                layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm,
+                mirror_x=mirror,
             )
             if rect.contains(pos):
                 return pl.cell_id
@@ -144,10 +150,12 @@ class PanelCanvas(QWidget):
         """Вернуть прямоугольник ячейки (или подъячейки) в координатах виджета."""
         target = make_cell_id(row, col, path)
         layout = self.model.compute_display_layout()
+        mirror = self.model.settings_for().mirror_x
         for pl in layout.placements:
             if pl.cell_id == target:
                 return self._world_to_screen_rect(
-                    layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
+                    layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm,
+                    mirror_x=mirror,
                 )
         return None
 
@@ -270,13 +278,15 @@ class PanelCanvas(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def _paint_fiducials(self, painter: QPainter, layout: PanelLayout) -> None:
+        mirror = self.model.settings_for().mirror_x
         radius_px = max(3.5, (FIDUCIAL_DIAMETER_MM / 2.0) * self._scale)
         ring_px = radius_px + 2.5
         cross_px = radius_px + 5.0
         ring_pen = QPen(QColor(59, 130, 246, 175), 1.0)
         cross_pen = QPen(QColor("#e6edf3"), 1.0)
         for fx, fy in layout.fiducials:
-            sx = self._pan.x() + fx * self._scale
+            disp_fx = (layout.panel_width_mm - fx) if mirror else fx
+            sx = self._pan.x() + disp_fx * self._scale
             sy = self._pan.y() + (layout.panel_height_mm - fy) * self._scale
             center = QPointF(sx, sy)
             painter.setPen(ring_pen)
@@ -290,8 +300,12 @@ class PanelCanvas(QWidget):
             painter.drawLine(QPointF(sx, sy - cross_px), QPointF(sx, sy + cross_px))
 
     def _paint_cell(self, painter: QPainter, layout: PanelLayout, pl: CellPlacement) -> None:
+        active = self.model.active_layer
+        settings = self.model.settings_for(active)
+        meta = LAYER_META[active]
         cell_rect = self._world_to_screen_rect(
-            layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm
+            layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm,
+            mirror_x=settings.mirror_x,
         )
         cell = pl.cell
         cid = pl.cell_id
@@ -317,28 +331,42 @@ class PanelCanvas(QWidget):
             painter.setPen(QPen(_OCCUPIED_BORDER, 1.0))
             painter.drawRoundedRect(cell_rect, 3.0, 3.0)
 
-            content_rect = self._world_to_screen_rect(
-                layout,
-                pl.content_x_mm,
-                pl.content_y_mm,
-                pl.content_w_mm,
-                pl.content_h_mm,
-            )
-            image = self.renderer.render(
-                cell.source,
-                drill=cell.drill,
-                mirror_x=cell.mirror_x,
-                negative=cell.negative,
-                negative_margin_mm=cell.negative_margin_mm,
-            )
-            painter.drawImage(content_rect, image)
+            layer_src = cell.layer(active)
+            if layer_src is None and cell.drill is None:
+                if cell_rect.width() >= 48.0 and cell_rect.height() >= 26.0:
+                    font = QFont(self.font())
+                    font.setPointSize(max(7, min(10, int(cell_rect.height() / 7))))
+                    painter.setFont(font)
+                    painter.setPen(_EMPTY_TEXT)
+                    painter.drawText(cell_rect, Qt.AlignmentFlag.AlignCenter, "нет слоя")
+            else:
+                content_rect = self._world_to_screen_rect(
+                    layout,
+                    pl.content_x_mm,
+                    pl.content_y_mm,
+                    pl.content_w_mm,
+                    pl.content_h_mm,
+                    mirror_x=settings.mirror_x,
+                )
+                image = self.renderer.render(
+                    layer_src,
+                    drill=cell.drill,
+                    ref_origin_x_mm=cell.origin_x_mm,
+                    ref_origin_y_mm=cell.origin_y_mm,
+                    ref_width_mm=cell.effective_width_mm,
+                    ref_height_mm=cell.effective_height_mm,
+                    layer_color=QColor(meta.color_hex),
+                    mirror_x=settings.mirror_x,
+                    negative=settings.negative,
+                )
+                painter.drawImage(content_rect, image)
 
             flags: list[str] = []
             if cell.drill is not None:
                 flags.append("СВ")
-            if cell.negative:
+            if settings.negative and layer_src is not None:
                 flags.append("НЕГ")
-            if cell.mirror_x:
+            if settings.mirror_x:
                 flags.append("ЗЕРК")
             if flags and cell_rect.width() >= 48.0 and cell_rect.height() >= 28.0:
                 badge = " · ".join(flags)

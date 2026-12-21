@@ -33,9 +33,13 @@ MAX_IMAGE_DIM_PX = 1024
 class _RenderKey:
     path: Path | None
     drill_path: Path | None
+    ref_origin_x_mm: float
+    ref_origin_y_mm: float
+    ref_width_mm: float
+    ref_height_mm: float
+    layer_color: str
     mirror_x: bool
     negative: bool
-    negative_margin_mm: float
     width_px: int
     height_px: int
 
@@ -221,41 +225,42 @@ class CellRenderer:
         source: GerberSource | None,
         *,
         drill: DrillSource | None = None,
-        mirror_x: bool,
-        negative: bool,
-        negative_margin_mm: float,
+        ref_origin_x_mm: float | None = None,
+        ref_origin_y_mm: float | None = None,
+        ref_width_mm: float | None = None,
+        ref_height_mm: float | None = None,
+        layer_color: QColor = COPPER_COLOR,
+        mirror_x: bool = False,
+        negative: bool = False,
         max_px: int = MAX_IMAGE_DIM_PX,
     ) -> QImage:
-        """Вернуть QImage ячейки с учётом зеркала, негатива и сверловки Excellon."""
+        """Вернуть QImage ячейки в единой опорной рамке с учётом цвета слоя и сверловки."""
         if source is None and drill is None:
             raise ValueError("не заданы ни Gerber, ни Excellon для отрисовки")
 
-        if source is not None:
-            margin = float(negative_margin_mm) if negative else 0.0
-            eff_w = max(source.width_mm + 2.0 * margin, 1e-3)
-            eff_h = max(source.height_mm + 2.0 * margin, 1e-3)
-            ref_ox = source.origin_x_mm
-            ref_oy = source.origin_y_mm
-            use_negative = negative
-        else:
-            assert drill is not None
-            margin = 0.0
-            eff_w = max(drill.width_mm, 1e-3)
-            eff_h = max(drill.height_mm, 1e-3)
-            ref_ox = drill.origin_x_mm
-            ref_oy = drill.origin_y_mm
-            use_negative = False
+        anchor = source if source is not None else drill
+        assert anchor is not None
+        rox = anchor.origin_x_mm if ref_origin_x_mm is None else ref_origin_x_mm
+        roy = anchor.origin_y_mm if ref_origin_y_mm is None else ref_origin_y_mm
+        eff_w = max(anchor.width_mm if ref_width_mm is None else ref_width_mm, 1e-3)
+        eff_h = max(anchor.height_mm if ref_height_mm is None else ref_height_mm, 1e-3)
+        use_negative = negative if source is not None else False
 
         scale = min(max_px / eff_w, max_px / eff_h)
         width_px = max(16, round(eff_w * scale))
         height_px = max(16, round(eff_h * scale))
 
+        color_key = layer_color.name()
         key = _RenderKey(
             path=source.path if source is not None else None,
             drill_path=drill.path if drill is not None else None,
+            ref_origin_x_mm=round(rox, 5),
+            ref_origin_y_mm=round(roy, 5),
+            ref_width_mm=round(eff_w, 5),
+            ref_height_mm=round(eff_h, 5),
+            layer_color=color_key,
             mirror_x=mirror_x,
             negative=use_negative,
-            negative_margin_mm=margin,
             width_px=width_px,
             height_px=height_px,
         )
@@ -264,7 +269,7 @@ class CellRenderer:
             return cached
 
         image = QImage(width_px, height_px, QImage.Format.Format_ARGB32)
-        bg = COPPER_COLOR if use_negative else SUBSTRATE_COLOR
+        bg = layer_color if use_negative else SUBSTRATE_COLOR
         image.fill(bg)
 
         painter = QPainter(image)
@@ -279,22 +284,23 @@ class CellRenderer:
         if mirror_x:
             transform.translate(eff_w, 0.0)
             transform.scale(-1.0, 1.0)
-        if margin != 0.0:
-            transform.translate(margin, margin)
         painter.setTransform(transform)
 
         if source is not None:
+            painter.save()
+            painter.translate(source.origin_x_mm - rox, source.origin_y_mm - roy)
             for prim in self._get_primitives(source):
                 _draw_primitive(
                     painter,
                     prim,
-                    copper=COPPER_COLOR,
+                    copper=layer_color,
                     substrate=SUBSTRATE_COLOR,
                     negative=use_negative,
                 )
+            painter.restore()
 
         if drill is not None:
-            self._draw_drill(painter, drill, ref_ox=ref_ox, ref_oy=ref_oy)
+            self._draw_drill(painter, drill, ref_ox=rox, ref_oy=roy)
 
         painter.end()
         self._images[key] = image

@@ -1,9 +1,10 @@
-"""Модель панели: сетка ячеек с рекурсивным разбиением, раскладка, выделение и экспорт."""
+"""Модель панели: многослойные ячейки с общим габаритом, разбиением и экспортом."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -16,13 +17,14 @@ from .gerber_io import (
     DrillSlot,
     DrillSource,
     GerberSource,
-    detect_file_kind,
     export_panel_gerber,
     load_excellon_source,
     load_gerber_source,
+    merge_drill_sources,
     transform_cell_drill,
     write_panel_excellon,
 )
+from .layers import ALL_LAYERS, LAYER_META, ImportTarget, LayerId, detect_import_target
 
 __all__ = [
     "DEFAULT_EMPTY_CELL_MM",
@@ -30,6 +32,7 @@ __all__ = [
     "CellPath",
     "CellPlacement",
     "CellState",
+    "LayerSettings",
     "PanelLayout",
     "PanelModel",
     "SplitAxis",
@@ -71,6 +74,18 @@ def format_cell_label(cid: CellId, *, separator: str = ", ") -> str:
 
 
 @dataclass(slots=True)
+class LayerSettings:
+    """Флаги экспорта/предпросмотра для одного слоя панели.
+
+    По умолчанию оба выключены: стандарт CAD/ALIS — вид сверху и позитив
+    с корректными X2-атрибутами (%TF.FileFunction).
+    """
+
+    negative: bool = False
+    mirror_x: bool = False
+
+
+@dataclass(slots=True)
 class SplitNode:
     """Узел двоичного дерева разбиения ячейки.
 
@@ -86,35 +101,70 @@ class SplitNode:
 
 @dataclass(slots=True)
 class CellState:
-    """Содержимое и флаги преобразования одной ячейки (или подъячейки)."""
+    """Комплект слоёв одной ячейки (или подъячейки) с единым общим габаритом."""
 
-    source: GerberSource | None = None
+    layers: dict[LayerId, GerberSource] = field(default_factory=dict)
     drill: DrillSource | None = None
-    negative: bool = False
-    negative_margin_mm: float = 0.0
-    mirror_x: bool = False
 
     @property
     def is_empty(self) -> bool:
-        return self.source is None and self.drill is None
+        return not self.layers and self.drill is None
+
+    def layer(self, layer_id: LayerId) -> GerberSource | None:
+        return self.layers.get(layer_id)
+
+    def unified_bounds_mm(self) -> tuple[float, float, float, float] | None:
+        """Объединённый bbox (min_x, min_y, max_x, max_y) всех слоёв и сверловки ячейки."""
+        min_x = math.inf
+        min_y = math.inf
+        max_x = -math.inf
+        max_y = -math.inf
+
+        for src in self.layers.values():
+            min_x = min(min_x, src.origin_x_mm)
+            min_y = min(min_y, src.origin_y_mm)
+            max_x = max(max_x, src.origin_x_mm + src.width_mm)
+            max_y = max(max_y, src.origin_y_mm + src.height_mm)
+
+        if self.drill is not None:
+            min_x = min(min_x, self.drill.origin_x_mm)
+            min_y = min(min_y, self.drill.origin_y_mm)
+            max_x = max(max_x, self.drill.origin_x_mm + self.drill.width_mm)
+            max_y = max(max_y, self.drill.origin_y_mm + self.drill.height_mm)
+
+        if not math.isfinite(min_x):
+            return None
+        return (min_x, min_y, max_x, max_y)
+
+    def gerber_bounds_mm(self) -> tuple[float, float, float, float] | None:
+        """Объединённый bbox только Gerber-слоёв (для подбора формата Excellon)."""
+        if not self.layers:
+            return None
+        min_x = min(s.origin_x_mm for s in self.layers.values())
+        min_y = min(s.origin_y_mm for s in self.layers.values())
+        max_x = max(s.origin_x_mm + s.width_mm for s in self.layers.values())
+        max_y = max(s.origin_y_mm + s.height_mm for s in self.layers.values())
+        return (min_x, min_y, max_x, max_y)
+
+    @property
+    def origin_x_mm(self) -> float:
+        bounds = self.unified_bounds_mm()
+        return bounds[0] if bounds is not None else 0.0
+
+    @property
+    def origin_y_mm(self) -> float:
+        bounds = self.unified_bounds_mm()
+        return bounds[1] if bounds is not None else 0.0
 
     @property
     def effective_width_mm(self) -> float:
-        if self.source is not None:
-            extra = 2.0 * self.negative_margin_mm if self.negative else 0.0
-            return self.source.width_mm + extra
-        if self.drill is not None:
-            return self.drill.width_mm
-        return 0.0
+        bounds = self.unified_bounds_mm()
+        return (bounds[2] - bounds[0]) if bounds is not None else 0.0
 
     @property
     def effective_height_mm(self) -> float:
-        if self.source is not None:
-            extra = 2.0 * self.negative_margin_mm if self.negative else 0.0
-            return self.source.height_mm + extra
-        if self.drill is not None:
-            return self.drill.height_mm
-        return 0.0
+        bounds = self.unified_bounds_mm()
+        return (bounds[3] - bounds[1]) if bounds is not None else 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,7 +552,6 @@ def _compute_positions(
             cur_x += gap_x_mm
     total_w = cur_x
 
-    # Строка rows[0] — верхняя, rows[-1] — нижняя (y = 0 в Gerber).
     row_y: list[float] = [0.0] * len(row_heights)
     cur_y = 0.0
     for idx in range(len(row_heights) - 1, -1, -1):
@@ -515,7 +564,7 @@ def _compute_positions(
 
 
 class PanelModel:
-    """Хранилище состояния панели и операции над ней."""
+    """Хранилище состояния многослойной панели и операции над ней."""
 
     def __init__(
         self,
@@ -537,6 +586,10 @@ class PanelModel:
         self.selected: set[CellId] = set()
         self.source_cache: dict[Path, GerberSource] = {}
         self.drill_cache: dict[Path, DrillSource] = {}
+        self.active_layer: LayerId = LayerId.COPPER_TOP
+        self.layer_settings: dict[LayerId, LayerSettings] = {
+            lid: LayerSettings() for lid in ALL_LAYERS
+        }
         self.auto_fiducials: bool = False
         self.export_drill: bool = False
 
@@ -546,6 +599,32 @@ class PanelModel:
             for c in range(self.cols):
                 leaves.extend(_walk_leaves(r, c, self.splits.get((r, c)), ()))
         return leaves
+
+    def populated_layers(self) -> set[LayerId]:
+        present: set[LayerId] = set()
+        for cid in self.all_leaf_ids():
+            cell = self.cells.get(cid)
+            if cell is not None:
+                present.update(cell.layers.keys())
+        return present
+
+    def set_active_layer(self, layer_id: LayerId) -> None:
+        self.active_layer = layer_id
+
+    def settings_for(self, layer_id: LayerId | None = None) -> LayerSettings:
+        target = self.active_layer if layer_id is None else layer_id
+        return self.layer_settings[target]
+
+    def set_layer_settings(
+        self,
+        layer_id: LayerId,
+        *,
+        negative: bool,
+        mirror_x: bool,
+    ) -> None:
+        st = self.layer_settings[layer_id]
+        st.negative = bool(negative)
+        st.mirror_x = bool(mirror_x)
 
     @property
     def has_drill(self) -> bool:
@@ -742,91 +821,86 @@ class PanelModel:
     def _selected_reference_bbox_mm(self) -> tuple[float, float, float, float] | None:
         for cid in sorted(self.selected, key=lambda item: parse_cell_id(item)):
             cell = self.cells.get(cid)
-            if cell is not None and cell.source is not None:
-                s = cell.source
-                return (
-                    s.origin_x_mm,
-                    s.origin_y_mm,
-                    s.origin_x_mm + s.width_mm,
-                    s.origin_y_mm + s.height_mm,
-                )
+            if cell is not None:
+                bounds = cell.gerber_bounds_mm()
+                if bounds is not None:
+                    return bounds
         return None
 
-    def load_file_to_selected(self, path: Path | str) -> GerberSource | DrillSource:
-        """Загрузить Gerber или Excellon и разместить во всех выбранных ячейках."""
+    def assign_files_to_selected(
+        self,
+        assignments: Sequence[tuple[Path | str, ImportTarget]],
+    ) -> list[GerberSource | DrillSource]:
+        """Загрузить файлы по явно заданным слоям в выбранные ячейки.
+
+        Сначала грузятся Gerber-слои, затем Excellon (чтобы сразу иметь общий bbox).
+        Несколько файлов сверловки в одном пакете объединяются в один DrillSource.
+        """
         if not self.selected:
             raise ValueError("не выбрано ни одной ячейки")
-        file_path = Path(path)
-        kind = detect_file_kind(file_path)
-        if kind == "excellon":
-            drill = self.load_drill_source(
-                file_path,
-                reference_bbox_mm=self._selected_reference_bbox_mm(),
-            )
-            for cid in self.selected:
-                existing = self.cells.get(cid)
-                if existing is None:
-                    self.cells[cid] = CellState(drill=drill)
-                else:
-                    existing.drill = drill
-            return drill
 
-        source = self.load_source(file_path)
-        for cid in self.selected:
-            existing = self.cells.get(cid)
-            if existing is None:
-                self.cells[cid] = CellState(source=source)
+        gerber_items: list[tuple[Path, LayerId]] = []
+        drill_paths: list[Path] = []
+        for raw_path, target in assignments:
+            if target == "skip":
+                continue
+            file_path = Path(raw_path)
+            if target == "drill":
+                drill_paths.append(file_path)
             else:
-                existing.source = source
-        return source
+                gerber_items.append((file_path, target))
+
+        loaded: list[GerberSource | DrillSource] = []
+        for file_path, layer_id in gerber_items:
+            source = self.load_source(file_path)
+            for cid in self.selected:
+                cell = self.cells.get(cid)
+                if cell is None:
+                    cell = CellState()
+                    self.cells[cid] = cell
+                cell.layers[layer_id] = source
+            loaded.append(source)
+
+        if drill_paths:
+            ref_bbox = self._selected_reference_bbox_mm()
+            drill_sources = [
+                self.load_drill_source(dp, reference_bbox_mm=ref_bbox)
+                for dp in drill_paths
+            ]
+            merged = merge_drill_sources(drill_sources)
+            for cid in self.selected:
+                cell = self.cells.get(cid)
+                if cell is None:
+                    cell = CellState()
+                    self.cells[cid] = cell
+                cell.drill = merged
+            loaded.extend(drill_sources)
+
+        return loaded
 
     def load_files_to_selected(
         self,
         paths: Sequence[Path | str],
+        *,
+        fallback_layer: LayerId | None = None,
     ) -> list[GerberSource | DrillSource]:
-        """Загрузить один или несколько файлов (Gerber + Excellon) в выбранные ячейки.
-
-        Gerber-файлы загружаются первыми, чтобы у Excellon сразу был габарит платы
-        для точного определения формата координат при неоднозначном заголовке.
-        """
+        """Автоматически определить слои и загрузить файлы в выбранные ячейки."""
         if not self.selected:
             raise ValueError("не выбрано ни одной ячейки")
         if not paths:
             return []
-        classified = [(Path(p), detect_file_kind(p)) for p in paths]
-        ordered = [p for p, kind in classified if kind == "gerber"] + [
-            p for p, kind in classified if kind == "excellon"
-        ]
-        loaded: list[GerberSource | DrillSource] = []
-        for file_path in ordered:
-            loaded.append(self.load_file_to_selected(file_path))
-        return loaded
-
-    def apply_transforms_to_selected(
-        self,
-        *,
-        negative: bool,
-        negative_margin_mm: float,
-        mirror_x: bool,
-    ) -> int:
-        """Установить точные флаги преобразований для всех выбранных ячеек."""
-        if negative_margin_mm < 0.0:
-            raise ValueError("отступ негатива не может быть отрицательным")
-        count = 0
-        margin = float(negative_margin_mm)
-        for cid in self.selected:
-            cell = self.cells.get(cid)
-            if cell is None:
-                cell = CellState()
-                self.cells[cid] = cell
-            cell.negative = negative
-            cell.negative_margin_mm = margin
-            cell.mirror_x = mirror_x
-            count += 1
-        return count
+        default_layer = self.active_layer if fallback_layer is None else fallback_layer
+        assignments: list[tuple[Path | str, ImportTarget]] = []
+        for raw_path in paths:
+            det = detect_import_target(raw_path)
+            target = det.target
+            if target == "skip" and det.source == "":
+                target = default_layer
+            assignments.append((raw_path, target))
+        return self.assign_files_to_selected(assignments)
 
     def clear_selected(self) -> int:
-        """Удалить содержимое и сбросить флаги у всех выбранных ячеек."""
+        """Удалить все слои и сверловку у всех выбранных ячеек."""
         cleared = 0
         for cid in self.selected:
             if cid in self.cells:
@@ -836,7 +910,7 @@ class PanelModel:
         return cleared
 
     def compute_export_layout(self) -> PanelLayout:
-        """Раскладка для экспорта: пустые крайние строки и столбцы обрезаются."""
+        """Раскладка для экспорта: единый union-габарит ячеек, обрезка крайних пустых."""
         occupied_slots = [
             (r, c)
             for r in range(self.rows)
@@ -962,7 +1036,7 @@ class PanelModel:
         self,
         layout: PanelLayout,
     ) -> tuple[list[DrillHole], list[DrillSlot]]:
-        """Собрать отверстия и пазы панели (только при включённом export_drill)."""
+        """Собрать единую сверловку панели (вид сверху, только при export_drill=True)."""
         if not self.export_drill:
             return [], []
 
@@ -972,26 +1046,10 @@ class PanelModel:
             cell = pl.cell
             if cell.drill is None:
                 continue
-            if cell.source is not None:
-                ref_ox = cell.source.origin_x_mm
-                ref_oy = cell.source.origin_y_mm
-                ref_w = cell.source.width_mm
-                neg = cell.negative
-                neg_margin = cell.negative_margin_mm
-            else:
-                ref_ox = cell.drill.origin_x_mm
-                ref_oy = cell.drill.origin_y_mm
-                ref_w = cell.drill.width_mm
-                neg = False
-                neg_margin = 0.0
             cell_holes, cell_slots = transform_cell_drill(
                 cell.drill,
-                ref_origin_x_mm=ref_ox,
-                ref_origin_y_mm=ref_oy,
-                ref_width_mm=ref_w,
-                mirror_x=cell.mirror_x,
-                negative=neg,
-                negative_margin_mm=neg_margin,
+                ref_origin_x_mm=cell.origin_x_mm,
+                ref_origin_y_mm=cell.origin_y_mm,
                 offset_x_mm=pl.content_x_mm,
                 offset_y_mm=pl.content_y_mm,
             )
@@ -1004,22 +1062,60 @@ class PanelModel:
 
         return holes, slots
 
-    def export_gerber(self, output_path: Path | str | None = None) -> GerberFile:
-        """Экспортировать текущую панель в плоский RS-274X Gerber и (при наличии) Excellon."""
+    def export_layer_gerber(
+        self,
+        layer_id: LayerId,
+        output_path: Path | str | None = None,
+    ) -> GerberFile:
+        """Экспортировать один указанный слой панели в RS-274X с X2-атрибутами."""
         layout = self.compute_export_layout()
         if not layout.placements:
             raise ValueError("панель пуста: нечего сохранять")
-        panel = export_panel_gerber(
+        st = self.layer_settings[layer_id]
+        return export_panel_gerber(
             layout.placements,
             output_path=output_path,
+            layer_id=layer_id,
+            negative=st.negative,
+            mirror_x=st.mirror_x,
+            panel_width_mm=layout.panel_width_mm,
             fiducials=layout.fiducials,
         )
-        if output_path is not None:
-            holes, slots = self.collect_panel_drill(layout)
-            if holes or slots:
-                write_panel_excellon(
-                    holes,
-                    slots,
-                    Path(output_path).with_suffix(".drl"),
-                )
-        return panel
+
+    def export_bundle(self, base_path: Path | str) -> list[Path]:
+        """Сохранить все заполненные слои (<имя>_<слой>.gbr) и один <имя>.drl."""
+        layout = self.compute_export_layout()
+        if not layout.placements:
+            raise ValueError("панель пуста: нечего сохранять")
+
+        target = Path(base_path)
+        folder = target.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = target.stem if target.suffix.lower() in (".gbr", ".drl") else target.name
+
+        populated = self.populated_layers()
+        written: list[Path] = []
+        for layer_id in ALL_LAYERS:
+            if layer_id not in populated:
+                continue
+            meta = LAYER_META[layer_id]
+            out_gbr = folder / f"{stem}_{meta.file_suffix}.gbr"
+            st = self.layer_settings[layer_id]
+            export_panel_gerber(
+                layout.placements,
+                output_path=out_gbr,
+                layer_id=layer_id,
+                negative=st.negative,
+                mirror_x=st.mirror_x,
+                panel_width_mm=layout.panel_width_mm,
+                fiducials=layout.fiducials,
+            )
+            written.append(out_gbr)
+
+        holes, slots = self.collect_panel_drill(layout)
+        if holes or slots:
+            out_drl = folder / f"{stem}.drl"
+            write_panel_excellon(holes, slots, out_drl)
+            written.append(out_drl)
+
+        return written

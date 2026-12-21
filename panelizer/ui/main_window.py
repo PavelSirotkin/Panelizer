@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -19,16 +20,26 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QRadioButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from panelizer.gerber_io import DrillSource, GerberLoadError
+from panelizer.layers import (
+    ALL_LAYERS,
+    LAYER_META,
+    ImportTarget,
+    LayerId,
+    detect_import_target,
+)
 from panelizer.model import CellId, PanelModel, format_cell_label, parse_cell_id
 from version import VERSION
 
 from .canvas import PanelCanvas
+from .layer_dialog import LayerImportDialog
 
 __all__ = ["MainWindow", "resource_path"]
 
@@ -69,6 +80,7 @@ def _load_app_icon() -> QIcon:
 def _make_card(title: str, parent: QWidget) -> tuple[QFrame, QVBoxLayout]:
     card = QFrame(parent)
     card.setObjectName("card")
+    card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
     layout = QVBoxLayout(card)
     layout.setContentsMargins(12, 10, 12, 10)
     layout.setSpacing(8)
@@ -85,24 +97,29 @@ def _field_label(text: str, parent: QWidget) -> QLabel:
 
 
 class MainWindow(QMainWindow):
-    """Главное окно: рабочее поле -> строка состояния -> нижние карточки управления."""
+    """Главное окно: полоса слоёв -> рабочее поле -> строка состояния -> карточки."""
 
     def __init__(self) -> None:
         super().__init__()
         self.model = PanelModel(rows=2, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
         self._last_dir: Path = Path.cwd()
         self._hover_id: CellId | None = None
+        self.layer_radios: dict[LayerId, QRadioButton] = {}
+        self._layer_group = QButtonGroup(self)
 
         self.setWindowTitle(f"Panelizer {VERSION}")
         icon = _load_app_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)
-        self.resize(1120, 760)
+        self.resize(1160, 780)
 
         central = QWidget(self)
         root = QVBoxLayout(central)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
+
+        # 0. Полоса переключения слоёв над рабочим полем.
+        root.addWidget(self._build_layer_bar(central))
 
         # 1. Рабочее поле — прямоугольник.
         self.canvas = PanelCanvas(self.model, central)
@@ -129,6 +146,10 @@ class MainWindow(QMainWindow):
         self.counts_label.setObjectName("mutedStatus")
         self.hover_label = QLabel(status_frame)
         self.hover_label.setObjectName("mutedStatus")
+        self.hover_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.hover_label.setMinimumWidth(0)
         self.hover_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
@@ -157,7 +178,36 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._clear_selection)
         QShortcut(QKeySequence.StandardKey.Delete, self, self._clear_selected)
 
+        self._sync_layer_controls()
         self._refresh_status()
+
+    def _build_layer_bar(self, parent: QWidget) -> QFrame:
+        bar = QFrame(parent)
+        bar.setObjectName("layerBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(6)
+
+        title = QLabel("СЛОЙ", bar)
+        title.setObjectName("cardTitle")
+        layout.addWidget(title)
+        layout.addSpacing(6)
+
+        for idx, layer_id in enumerate(ALL_LAYERS):
+            meta = LAYER_META[layer_id]
+            radio = QRadioButton(meta.label, bar)
+            radio.setToolTip(f"Переключить видимый слой на «{meta.label}»")
+            self._layer_group.addButton(radio, idx)
+            self.layer_radios[layer_id] = radio
+            layout.addWidget(radio)
+            if layer_id == self.model.active_layer:
+                radio.setChecked(True)
+            radio.toggled.connect(
+                lambda checked, lid=layer_id: self._on_layer_selected(lid, checked)
+            )
+
+        layout.addStretch(1)
+        return bar
 
     def _build_panel_group(self, parent: QWidget) -> QFrame:
         card, card_layout = _make_card("Панель", parent)
@@ -212,8 +262,7 @@ class MainWindow(QMainWindow):
         self.load_btn = QPushButton("Файл…", card)
         self.load_btn.setObjectName("secondaryAccent")
         self.load_btn.setToolTip(
-            "Загрузить Gerber и/или Excellon в выбранные ячейки "
-            "(можно выбрать оба файла сразу)"
+            "Загрузить комплект Gerber и/или Excellon в выбранные ячейки"
         )
         self.clear_btn = QPushButton("Очистить", card)
         self.clear_btn.setObjectName("dangerButton")
@@ -237,43 +286,30 @@ class MainWindow(QMainWindow):
         return card
 
     def _build_transform_group(self, parent: QWidget) -> QFrame:
-        card, card_layout = _make_card("Преобразования", parent)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(6)
-
+        card, card_layout = _make_card("Активный слой", parent)
         self.negative_cb = QCheckBox("Негатив", card)
-        self.mirror_cb = QCheckBox("Зеркально", card)
-
-        self.neg_margin_spin = QDoubleSpinBox(card)
-        self.neg_margin_spin.setRange(0.0, 50.0)
-        self.neg_margin_spin.setDecimals(2)
-        self.neg_margin_spin.setSingleStep(0.5)
-        self.neg_margin_spin.setValue(0.0)
-        self.neg_margin_spin.setSuffix(" мм")
-        self.neg_margin_spin.setEnabled(False)
-        self.neg_margin_spin.setToolTip(
-            "Дополнительная рамка тёмного фона вокруг негативной платы (в мм)"
+        self.negative_cb.setToolTip(
+            "Инвертировать полярность активного слоя (по умолчанию выключено — "
+            "ALIS сам ставит негатив для маски)"
         )
+        self.mirror_cb = QCheckBox("Зеркально", card)
+        self.mirror_cb.setToolTip(
+            "Отзеркалить всю панель по горизонтали для активного слоя "
+            "(по умолчанию выключено — ALIS сам зеркалит нижние слои вместе со сверловкой)"
+        )
+        card_layout.addWidget(self.negative_cb)
+        card_layout.addWidget(self.mirror_cb)
+        card_layout.addStretch(1)
 
-        self.apply_btn = QPushButton("Применить к выбранным", card)
-
-        grid.addWidget(self.negative_cb, 0, 0)
-        grid.addWidget(_field_label("Поле", card), 0, 1)
-        grid.addWidget(self.neg_margin_spin, 0, 2)
-        grid.addWidget(self.mirror_cb, 1, 0)
-        grid.addWidget(self.apply_btn, 1, 1, 1, 2)
-        card_layout.addLayout(grid)
-
-        self.negative_cb.toggled.connect(self.neg_margin_spin.setEnabled)
-        self.apply_btn.clicked.connect(self._on_apply_transforms)
+        self.negative_cb.toggled.connect(self._on_layer_flags_changed)
+        self.mirror_cb.toggled.connect(self._on_layer_flags_changed)
         return card
 
     def _build_export_group(self, parent: QWidget) -> QFrame:
         card, card_layout = _make_card("Экспорт", parent)
         self.export_btn = QPushButton("Создать панель", card)
         self.export_btn.setObjectName("primaryButton")
-        self.export_btn.setMinimumWidth(180)
+        self.export_btn.setMinimumWidth(190)
         self.export_btn.clicked.connect(self._on_export_panel)
 
         opts_row = QHBoxLayout()
@@ -282,14 +318,14 @@ class MainWindow(QMainWindow):
 
         self.fiducials_cb = QCheckBox("Автореперы (Ø 0.5 мм)", card)
         self.fiducials_cb.setToolTip(
-            "Добавить 4 опорные апертуры Ø 0.5 мм по углам панели в Gerber; "
+            "Добавить 4 опорные апертуры Ø 0.5 мм по углам панели во все слои Gerber; "
             "при включённой «Сверловке» координаты реперов также пишутся в .drl"
         )
         self.fiducials_cb.toggled.connect(self._on_fiducials_changed)
 
         self.drill_cb = QCheckBox("Сверловка", card)
         self.drill_cb.setToolTip(
-            "При сохранении панели создать Excellon-файл (.drl) "
+            "Сохранить единый верхний Excellon-файл (<имя>.drl) "
             "со сверловкой всех ячеек (и автореперами, если они включены)"
         )
         self.drill_cb.toggled.connect(self.model.set_export_drill)
@@ -300,6 +336,45 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(self.export_btn)
         card_layout.addLayout(opts_row)
         return card
+
+    def _on_layer_selected(self, layer_id: LayerId, checked: bool) -> None:
+        if not checked:
+            return
+        self.model.set_active_layer(layer_id)
+        self._sync_layer_controls()
+        self.canvas.update()
+        self._refresh_status()
+
+    def _on_layer_flags_changed(self) -> None:
+        self.model.set_layer_settings(
+            self.model.active_layer,
+            negative=self.negative_cb.isChecked(),
+            mirror_x=self.mirror_cb.isChecked(),
+        )
+        self.canvas.update()
+        self._refresh_status()
+
+    def _sync_layer_controls(self) -> None:
+        st = self.model.settings_for()
+        self.negative_cb.blockSignals(True)
+        self.mirror_cb.blockSignals(True)
+        self.negative_cb.setChecked(st.negative)
+        self.mirror_cb.setChecked(st.mirror_x)
+        self.negative_cb.blockSignals(False)
+        self.mirror_cb.blockSignals(False)
+
+        radio = self.layer_radios.get(self.model.active_layer)
+        if radio is not None and not radio.isChecked():
+            radio.blockSignals(True)
+            radio.setChecked(True)
+            radio.blockSignals(False)
+
+    def _refresh_layer_indicators(self) -> None:
+        populated = self.model.populated_layers()
+        for layer_id, radio in self.layer_radios.items():
+            meta = LAYER_META[layer_id]
+            marker = "● " if layer_id in populated else "○ "
+            radio.setText(f"{marker}{meta.label}")
 
     def _on_grid_changed(self) -> None:
         self.model.set_grid(self.rows_spin.value(), self.cols_spin.value())
@@ -348,7 +423,7 @@ class MainWindow(QMainWindow):
 
         file_list, _ = QFileDialog.getOpenFileNames(
             self,
-            "Выберите Gerber и/или Excellon",
+            "Выберите файлы Gerber и/или Excellon",
             str(self._last_dir),
             _FILE_FILTER,
         )
@@ -357,14 +432,37 @@ class MainWindow(QMainWindow):
 
         paths = [Path(item) for item in file_list]
         self._last_dir = paths[0].parent
-        self.load_files_into_selected(paths)
 
-    def load_files_into_selected(self, paths: Sequence[Path]) -> bool:
-        """Загрузить Gerber и/или Excellon файлы в выбранные ячейки и обновить UI."""
-        if not paths:
+        try:
+            detected = [detect_import_target(p) for p in paths]
+        except GerberLoadError as exc:
+            QMessageBox.critical(self, "Ошибка чтения файла", str(exc))
+            return
+
+        if len(detected) >= 2 or not detected[0].confident:
+            dlg = LayerImportDialog(
+                detected,
+                fallback_layer=self.model.active_layer,
+                parent=self,
+            )
+            if dlg.exec() != LayerImportDialog.DialogCode.Accepted:
+                return
+            assignments = dlg.assignments()
+        else:
+            assignments = [(item.path, item.target) for item in detected]
+
+        self.assign_files_into_selected(assignments)
+
+    def assign_files_into_selected(
+        self,
+        assignments: Sequence[tuple[Path, ImportTarget]],
+    ) -> bool:
+        """Загрузить файлы по явно заданным слоям в выбранные ячейки."""
+        active_items = [(p, t) for p, t in assignments if t != "skip"]
+        if not active_items:
             return False
         try:
-            loaded = self.model.load_files_to_selected(paths)
+            loaded = self.model.assign_files_to_selected(active_items)
         except (GerberLoadError, ValueError) as exc:
             QMessageBox.critical(self, "Ошибка загрузки файла", str(exc))
             return False
@@ -372,35 +470,48 @@ class MainWindow(QMainWindow):
         if any(isinstance(item, DrillSource) for item in loaded):
             self.drill_cb.setChecked(True)
 
+        # Если активный слой пуст, переключаемся на первый загруженный Gerber-слой.
+        populated = self.model.populated_layers()
+        if self.model.active_layer not in populated and populated:
+            for _, target in active_items:
+                if isinstance(target, LayerId):
+                    self.model.set_active_layer(target)
+                    break
+
         self.model.clear_selection()
+        self._sync_layer_controls()
         self.canvas.fit_view()
         self._refresh_status()
 
         warn_count = sum(len(item.warnings) for item in loaded)
         if warn_count:
-            names = ", ".join(item.name for item in loaded)
-            self.hover_label.setText(f"Загружено: {names} ({warn_count} предупрежд.)")
+            tooltip = "\n".join(item.name for item in loaded)
+            self._set_hover_text(
+                f"Загружено файлов: {len(loaded)} ({warn_count} предупрежд.)",
+                tooltip,
+            )
         return True
+
+    def load_files_into_selected(self, paths: Sequence[Path]) -> bool:
+        """Автоопределить слои и загрузить файлы в выбранные ячейки."""
+        if not paths:
+            return False
+        try:
+            detected = [detect_import_target(p) for p in paths]
+        except GerberLoadError as exc:
+            QMessageBox.critical(self, "Ошибка загрузки файла", str(exc))
+            return False
+        assignments: list[tuple[Path, ImportTarget]] = []
+        for item in detected:
+            target = item.target
+            if target == "skip" and item.source == "":
+                target = self.model.active_layer
+            assignments.append((item.path, target))
+        return self.assign_files_into_selected(assignments)
 
     def load_gerber_into_selected(self, path: Path) -> bool:
         """Загрузить один файл (Gerber или Excellon) в выбранные ячейки."""
         return self.load_files_into_selected([path])
-
-    def _on_apply_transforms(self) -> None:
-        if not self.model.selected:
-            QMessageBox.information(
-                self,
-                "Преобразования",
-                "Сначала выберите ячейки, к которым нужно применить параметры.",
-            )
-            return
-        self.model.apply_transforms_to_selected(
-            negative=self.negative_cb.isChecked(),
-            negative_margin_mm=self.neg_margin_spin.value(),
-            mirror_x=self.mirror_cb.isChecked(),
-        )
-        self.canvas.fit_view()
-        self._refresh_status()
 
     def _confirm_export_drill(self) -> bool:
         if not self.model.export_drill or self.model.has_drill:
@@ -428,49 +539,46 @@ class MainWindow(QMainWindow):
 
     def _on_export_panel(self) -> None:
         if self.model.occupied_count == 0:
-            QMessageBox.information(self, "Создать панель", "Панель пуста: загрузите Gerber.")
+            QMessageBox.information(self, "Создать панель", "Панель пуста: загрузите файлы.")
             return
         if not self._confirm_export_drill():
             return
 
         file_str, _ = QFileDialog.getSaveFileName(
             self,
-            "Сохранить панель Gerber",
-            str(self._last_dir / "panel.gbr"),
-            "Файлы Gerber (*.gbr);;Все файлы (*.*)",
+            "Базовое имя комплекта панели",
+            str(self._last_dir / "panel"),
+            "Комплект Gerber (*.gbr);;Все файлы (*.*)",
         )
         if not file_str:
             return
 
-        out_path = Path(file_str)
-        if not out_path.suffix:
-            out_path = out_path.with_suffix(".gbr")
-        self._last_dir = out_path.parent
-        self.export_panel_to_file(out_path)
+        base_path = Path(file_str)
+        self._last_dir = base_path.parent
+        self.export_panel_to_file(base_path)
 
-    def export_panel_to_file(self, out_path: Path) -> bool:
-        """Сохранить текущую панель в файл и сообщить результат."""
+    def export_panel_to_file(self, base_path: Path) -> bool:
+        """Сохранить весь загруженный комплект слоёв (и один .drl при включении)."""
         try:
-            self.model.export_gerber(out_path)
+            written = self.model.export_bundle(base_path)
         except (GerberLoadError, ValueError, OSError) as exc:
             QMessageBox.critical(self, "Ошибка сохранения панели", str(exc))
             return False
 
         layout = self.model.compute_export_layout()
-        drl_path = out_path.with_suffix(".drl")
-        holes, slots = self.model.collect_panel_drill(layout)
         size_part = f"{layout.panel_width_mm:.2f} × {layout.panel_height_mm:.2f} мм"
-        if holes or slots:
-            self.hover_label.setText(
-                f"Сохранено: {out_path.name} + {drl_path.name} ({size_part})"
-            )
-        elif self.model.export_drill:
-            self.hover_label.setText(
-                f"Сохранено: {out_path.name} (сверловка не загружена — .drl не создан)"
-            )
+        tooltip = "\n".join(p.name for p in written)
+        if len(written) <= 2:
+            names = ", ".join(p.name for p in written)
+            text = f"Сохранено ({len(written)}): {names} ({size_part})"
         else:
-            self.hover_label.setText(f"Сохранено: {out_path.name} ({size_part})")
+            text = f"Сохранено файлов: {len(written)} ({size_part})"
+        self._set_hover_text(text, tooltip)
         return True
+
+    def _set_hover_text(self, text: str, tooltip: str = "") -> None:
+        self.hover_label.setText(text)
+        self.hover_label.setToolTip(tooltip or text)
 
     def _on_cell_hovered(self, cell_id: CellId | None) -> None:
         self._hover_id = cell_id
@@ -478,41 +586,34 @@ class MainWindow(QMainWindow):
 
     def _update_hover_label(self) -> None:
         if self._hover_id is None:
-            self.hover_label.setText("")
+            self._set_hover_text("")
             return
         row, col, _ = parse_cell_id(self._hover_id)
         if not (0 <= row < self.model.rows and 0 <= col < self.model.cols):
-            self.hover_label.setText("")
+            self._set_hover_text("")
             return
         label = format_cell_label(self._hover_id)
         cell = self.model.cell_at_id(self._hover_id)
         if cell.is_empty:
-            self.hover_label.setText(f"Ячейка [{label}]: пусто")
+            self._set_hover_text(f"Ячейка [{label}]: пусто")
             return
-        names: list[str] = []
-        if cell.source is not None:
-            names.append(cell.source.name)
+        parts: list[str] = [
+            LAYER_META[lid].short_label
+            for lid in ALL_LAYERS
+            if lid in cell.layers
+        ]
         if cell.drill is not None:
-            drill_info = f"{cell.drill.name} ({len(cell.drill.holes)} отв."
+            drill_info = f"СВ {len(cell.drill.holes)} отв."
             if cell.drill.slots:
                 drill_info += f", {len(cell.drill.slots)} паз."
-            drill_info += ")"
-            names.append(drill_info)
-        tags: list[str] = []
-        if cell.negative:
-            if cell.negative_margin_mm > 0.0:
-                tags.append(f"Негатив (+{cell.negative_margin_mm:g} мм)")
-            else:
-                tags.append("Негатив")
-        if cell.mirror_x:
-            tags.append("Зеркало")
-        tag_str = f"  [{' | '.join(tags)}]" if tags else ""
-        self.hover_label.setText(
-            f"Ячейка [{label}]: {' + '.join(names)} "
-            f"({cell.effective_width_mm:.2f} × {cell.effective_height_mm:.2f} мм){tag_str}"
+            parts.append(drill_info)
+        self._set_hover_text(
+            f"Ячейка [{label}]: {' · '.join(parts)} "
+            f"({cell.effective_width_mm:.2f} × {cell.effective_height_mm:.2f} мм)"
         )
 
     def _refresh_status(self) -> None:
+        self._refresh_layer_indicators()
         layout = self.model.compute_export_layout()
         if layout.placements:
             self.size_label.setText(
