@@ -281,15 +281,15 @@ class MainWindow(QMainWindow):
 
         self.fiducials_cb = QCheckBox("Автореперы (Ø 0.5 мм)", card)
         self.fiducials_cb.setToolTip(
-            "Добавить 4 опорных отверстия Ø 0.5 мм по углам панели "
-            "и включить их в Excellon-файл (.drl)"
+            "Добавить 4 опорные апертуры Ø 0.5 мм по углам панели в Gerber; "
+            "при включённой «Сверловке» координаты реперов также пишутся в .drl"
         )
         self.fiducials_cb.toggled.connect(self._on_fiducials_changed)
 
         self.drill_cb = QCheckBox("Сверловка", card)
         self.drill_cb.setToolTip(
             "При сохранении панели создать Excellon-файл (.drl) "
-            "со сверловкой всех ячеек"
+            "со сверловкой всех ячеек (и автореперами, если они включены)"
         )
         self.drill_cb.toggled.connect(self.model.set_export_drill)
 

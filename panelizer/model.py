@@ -532,39 +532,41 @@ class PanelModel:
         self,
         layout: PanelLayout,
     ) -> tuple[list[DrillHole], list[DrillSlot]]:
-        """Собрать все отверстия и пазы панели (сверловка ячеек + автореперы)."""
+        """Собрать отверстия и пазы панели (только при включённом export_drill)."""
+        if not self.export_drill:
+            return [], []
+
         holes: list[DrillHole] = []
         slots: list[DrillSlot] = []
-        if self.export_drill:
-            for pl in layout.placements:
-                cell = pl.cell
-                if cell.drill is None:
-                    continue
-                if cell.source is not None:
-                    ref_ox = cell.source.origin_x_mm
-                    ref_oy = cell.source.origin_y_mm
-                    ref_w = cell.source.width_mm
-                    neg = cell.negative
-                    neg_margin = cell.negative_margin_mm
-                else:
-                    ref_ox = cell.drill.origin_x_mm
-                    ref_oy = cell.drill.origin_y_mm
-                    ref_w = cell.drill.width_mm
-                    neg = False
-                    neg_margin = 0.0
-                cell_holes, cell_slots = transform_cell_drill(
-                    cell.drill,
-                    ref_origin_x_mm=ref_ox,
-                    ref_origin_y_mm=ref_oy,
-                    ref_width_mm=ref_w,
-                    mirror_x=cell.mirror_x,
-                    negative=neg,
-                    negative_margin_mm=neg_margin,
-                    offset_x_mm=pl.content_x_mm,
-                    offset_y_mm=pl.content_y_mm,
-                )
-                holes.extend(cell_holes)
-                slots.extend(cell_slots)
+        for pl in layout.placements:
+            cell = pl.cell
+            if cell.drill is None:
+                continue
+            if cell.source is not None:
+                ref_ox = cell.source.origin_x_mm
+                ref_oy = cell.source.origin_y_mm
+                ref_w = cell.source.width_mm
+                neg = cell.negative
+                neg_margin = cell.negative_margin_mm
+            else:
+                ref_ox = cell.drill.origin_x_mm
+                ref_oy = cell.drill.origin_y_mm
+                ref_w = cell.drill.width_mm
+                neg = False
+                neg_margin = 0.0
+            cell_holes, cell_slots = transform_cell_drill(
+                cell.drill,
+                ref_origin_x_mm=ref_ox,
+                ref_origin_y_mm=ref_oy,
+                ref_width_mm=ref_w,
+                mirror_x=cell.mirror_x,
+                negative=neg,
+                negative_margin_mm=neg_margin,
+                offset_x_mm=pl.content_x_mm,
+                offset_y_mm=pl.content_y_mm,
+            )
+            holes.extend(cell_holes)
+            slots.extend(cell_slots)
 
         if self.auto_fiducials and layout.fiducials:
             for fx, fy in layout.fiducials:

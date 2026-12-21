@@ -221,6 +221,14 @@ def test_auto_fiducials_checkbox_and_excellon_export(qtbot: QtBot, tmp_path: Pat
 
     win.canvas.repaint()
 
+    # Без галочки «Сверловка» создаётся только .gbr (без .drl), даже при включённых автореперах
+    out_gbr_only = tmp_path / "panel_auto_only.gbr"
+    assert win.export_panel_to_file(out_gbr_only) is True
+    assert out_gbr_only.exists()
+    assert not out_gbr_only.with_suffix(".drl").exists()
+
+    # С галочкой «Сверловка» создаются оба файла: .gbr и .drl (с координатами реперов)
+    win.drill_cb.setChecked(True)
     out_gbr = tmp_path / "panel_auto.gbr"
     assert win.export_panel_to_file(out_gbr) is True
     assert out_gbr.exists()

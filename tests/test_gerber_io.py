@@ -423,6 +423,12 @@ class TestFiducialsExport:
         assert layout.panel_width_mm == pytest.approx(expected_w, abs=1e-4)
         assert layout.panel_height_mm == pytest.approx(expected_h, abs=1e-4)
 
+        gbr_only_path = tmp_path / "panel_fid_only.gbr"
+        model.export_gerber(gbr_only_path)
+        assert gbr_only_path.exists()
+        assert not gbr_only_path.with_suffix(".drl").exists()
+
+        model.set_export_drill(True)
         gbr_path = tmp_path / "panel_fid.gbr"
         drl_path = tmp_path / "panel_fid.drl"
         model.export_gerber(gbr_path)

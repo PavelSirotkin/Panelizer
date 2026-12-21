@@ -257,7 +257,14 @@ class TestLayoutComputation:
         assert len(disp.fiducials) == 4
         assert disp.col_x_mm[0] == pytest.approx(FIDUCIAL_MARGIN_MM)
 
-        # Экспорт с включённым флагом создаёт .drl рядом с .gbr
+        # Без включённой «Сверловки» создаётся только .gbr (без .drl)
+        fid_only_gbr = tmp_path / "with_fid_only.gbr"
+        model.export_gerber(fid_only_gbr)
+        assert fid_only_gbr.exists()
+        assert not fid_only_gbr.with_suffix(".drl").exists()
+
+        # При включённой «Сверловке» создаётся .drl рядом с .gbr
+        model.set_export_drill(True)
         fid_gbr = tmp_path / "with_fid.gbr"
         model.export_gerber(fid_gbr)
         assert fid_gbr.exists()
@@ -298,11 +305,11 @@ class TestLayoutComputation:
             assert a.x_mm == pytest.approx(b.x_mm, abs=1e-6)
             assert a.y_mm == pytest.approx(b.y_mm, abs=1e-6)
 
-        # Матрица (auto_fiducials, export_drill)
+        # Матрица (auto_fiducials, export_drill): .drl пишется ТОЛЬКО при export_drill=True
         for use_fid, use_drill, expect_drl, expect_count in (
             (False, False, False, 0),
             (False, True, True, 136),
-            (True, False, True, 4),
+            (True, False, False, 0),
             (True, True, True, 140),
         ):
             m1.set_auto_fiducials(use_fid)
