@@ -30,6 +30,7 @@ class LayerId(StrEnum):
     MASK_BOT = "mask_bot"
     SILK_TOP = "silk_top"
     SILK_BOT = "silk_bot"
+    PROFILE = "profile"
 
 
 ImportTarget = LayerId | Literal["drill", "skip"]
@@ -47,6 +48,7 @@ class LayerMeta:
     color_hex: str
     is_bottom: bool
     is_mask: bool
+    is_profile: bool = False
 
 
 ALL_LAYERS: tuple[LayerId, ...] = (
@@ -56,6 +58,7 @@ ALL_LAYERS: tuple[LayerId, ...] = (
     LayerId.MASK_BOT,
     LayerId.SILK_TOP,
     LayerId.SILK_BOT,
+    LayerId.PROFILE,
 )
 
 LAYER_META: dict[LayerId, LayerMeta] = {
@@ -119,6 +122,17 @@ LAYER_META: dict[LayerId, LayerMeta] = {
         is_bottom=True,
         is_mask=False,
     ),
+    LayerId.PROFILE: LayerMeta(
+        layer_id=LayerId.PROFILE,
+        label="Контур",
+        short_label="Контур",
+        file_suffix="profile",
+        x2_function="Profile,NP",
+        color_hex="#38bdf8",
+        is_bottom=False,
+        is_mask=False,
+        is_profile=True,
+    ),
 }
 
 SOURCE_LABELS: dict[str, str] = {
@@ -147,6 +161,7 @@ class DetectedFile:
 _COPPER = "copper"
 _MASK = "soldermask"
 _LEGEND = "legend"
+_PROFILE = "profile"
 _TOP = "top"
 _BOTTOM = "bottom"
 
@@ -181,6 +196,9 @@ _EXT_MAP: dict[str, tuple[str, str]] = {
     ".sts": (_MASK, _BOTTOM),
     ".plc": (_LEGEND, _TOP),
     ".pls": (_LEGEND, _BOTTOM),
+    ".gm1": (_PROFILE, ""),
+    ".gko": (_PROFILE, ""),
+    ".gml": (_PROFILE, ""),
 }
 
 _SIDE_WORDS: dict[str, str] = {
@@ -195,7 +213,33 @@ _KIND_WORDS: dict[str, str] = {
     "copper": _COPPER,
     "soldermask": _MASK,
     "legend": _LEGEND,
+    "profile": _PROFILE,
+    "outline": _PROFILE,
 }
+
+_PROFILE_TOKENS = frozenset(
+    {
+        "profile",
+        "outline",
+        "edgecuts",
+        "boardoutline",
+        "keepout",
+        "mechanical1",
+        "mech1",
+        "gm1",
+        "gko",
+        "gml",
+        "контур",
+    }
+)
+_PROFILE_PAIRS = frozenset(
+    {
+        ("edge", "cuts"),
+        ("board", "outline"),
+        ("mechanical", "1"),
+        ("mech", "1"),
+    }
+)
 
 _COPPER_TOKENS = frozenset({"copper", "cu", "signal", "медь"})
 _MASK_TOKENS = frozenset({"mask", "soldermask", "solderstop", "маска"})
@@ -222,12 +266,7 @@ _UNSUPPORTED_TOKENS = frozenset(
         "паста",
         "assembly",
         "dimension",
-        "outline",
-        "profile",
-        "edge",
-        "cuts",
         "mechanical",
-        "keepout",
         "drilldrawing",
     }
 )
@@ -293,6 +332,13 @@ def _parse_x2_file_function(text: str) -> tuple[str, str, bool]:
 
 def _infer_from_tokens(tokens: list[str]) -> tuple[str, str, bool]:
     """Вернуть (kind, side, is_unsupported)."""
+    if any(tok in _PROFILE_TOKENS for tok in tokens):
+        return _PROFILE, "", False
+    if any(
+        (tokens[idx], tokens[idx + 1]) in _PROFILE_PAIRS
+        for idx in range(len(tokens) - 1)
+    ):
+        return _PROFILE, "", False
     if any(tok in _UNSUPPORTED_TOKENS for tok in tokens):
         return "", "", True
 
@@ -367,6 +413,10 @@ def detect_gerber_layer(path: Path | str, text: str) -> DetectedFile:
 
     x2_kind, x2_side, has_x2 = _parse_x2_file_function(text)
     if has_x2:
+        if x2_kind == _PROFILE:
+            return DetectedFile(
+                path=file_path, target=LayerId.PROFILE, source="x2", confident=True
+            )
         layer = _KIND_SIDE_TO_LAYER.get((x2_kind, x2_side))
         if layer is not None:
             return DetectedFile(path=file_path, target=layer, source="x2", confident=True)
@@ -401,6 +451,11 @@ def detect_gerber_layer(path: Path | str, text: str) -> DetectedFile:
         candidates.append((name_kind, name_side, "filename"))
 
     kind, side, source = _pick_best(candidates)
+    if kind == _PROFILE:
+        confident = source in ("layer_name", "extension")
+        return DetectedFile(
+            path=file_path, target=LayerId.PROFILE, source=source, confident=confident
+        )
     layer = _KIND_SIDE_TO_LAYER.get((kind, side))
     if layer is not None:
         confident = source in ("layer_name", "extension")

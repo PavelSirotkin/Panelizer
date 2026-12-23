@@ -23,6 +23,7 @@ from panelizer.gerber_io import (
     GerberSource,
     detect_file_kind,
     export_panel_gerber,
+    export_panel_profile_gerber,
     load_excellon_source,
     load_gerber_source,
     merge_drill_sources,
@@ -616,3 +617,19 @@ class TestFiducialsAndExcellon:
         assert bb[1][1] - bb[0][1] == pytest.approx(expected_h, abs=0.01)
         ex = ExcellonFile.open(str(tmp_path / "with_drl.drl"))
         assert len(ex.objects) == 4
+
+    def test_export_panel_profile_gerber_has_no_fiducials(self, tmp_path: Path) -> None:
+        model = PanelModel(rows=1, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
+        model.set_auto_fiducials(True)
+        model.set_export_profile(True)
+        src = load_gerber_source(SAMPLES / "DipTrace" / "1 - Верхний.gbr")
+        model.cells[(0, 0)] = CellState(layers={LayerId.COPPER_TOP: src})
+        layout = model.compute_export_layout()
+        out = tmp_path / "rect_profile.gbr"
+        export_panel_profile_gerber(layout.placements, output_path=out)
+        text = out.read_text(encoding="utf-8")
+        assert "%TF.FileFunction,Profile,NP*%" in text
+        assert "%TF.FilePolarity,Positive*%" in text
+        assert "D03*" not in text
+        reloaded = GerberFile.open(str(out))
+        assert len(reloaded.objects) == 4

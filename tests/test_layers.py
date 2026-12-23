@@ -18,10 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent
 MULTI = ROOT / "samples" / "Multi"
 
 
-def test_all_six_layers_have_unique_metadata() -> None:
-    assert len(ALL_LAYERS) == 6
-    assert len({LAYER_META[lid].file_suffix for lid in ALL_LAYERS}) == 6
-    assert len({LAYER_META[lid].x2_function for lid in ALL_LAYERS}) == 6
+def test_all_seven_layers_have_unique_metadata() -> None:
+    assert len(ALL_LAYERS) == 7
+    assert len({LAYER_META[lid].file_suffix for lid in ALL_LAYERS}) == 7
+    assert len({LAYER_META[lid].x2_function for lid in ALL_LAYERS}) == 7
 
 
 @pytest.mark.parametrize(
@@ -86,8 +86,33 @@ def test_detect_gerber_layer_x2_and_comments_and_extensions() -> None:
     assert d_unknown.source == ""
     assert d_unknown.confident is False
 
-    d_x2_other = detect_gerber_layer(
+    d_x2_profile = detect_gerber_layer(
         "board.gbr", "%TF.FileFunction,Profile,NP*%\n%FSLAX46Y46*%\n%MOMM*%\nM02*\n"
+    )
+    assert d_x2_profile.target == LayerId.PROFILE
+    assert d_x2_profile.source == "x2"
+    assert d_x2_profile.confident is True
+
+    d_x2_other = detect_gerber_layer(
+        "board.gbr", "%TF.FileFunction,Paste,Top*%\n%FSLAX46Y46*%\n%MOMM*%\nM02*\n"
     )
     assert d_x2_other.target == "skip"
     assert d_x2_other.source == "unsupported"
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_target"),
+    [
+        ("Материнка универсальная_Profile.gbr", LayerId.PROFILE),
+        ("simplified_periphery_board-Edge_Cuts.gbr", LayerId.PROFILE),
+        ("board.gm1", LayerId.PROFILE),
+        ("board.gko", LayerId.PROFILE),
+        ("board.gml", LayerId.PROFILE),
+        ("Mechanical_1.gbr", LayerId.PROFILE),
+        ("контур.gbr", LayerId.PROFILE),
+        ("Mechanical2.gbr", "skip"),
+    ],
+)
+def test_detect_profile_layer_variants(filename: str, expected_target: object) -> None:
+    det = detect_gerber_layer(filename, "%FSLAX46Y46*%\n%MOMM*%\nM02*\n")
+    assert det.target == expected_target

@@ -18,6 +18,7 @@ from .gerber_io import (
     DrillSource,
     GerberSource,
     export_panel_gerber,
+    export_panel_profile_gerber,
     load_excellon_source,
     load_gerber_source,
     merge_drill_sources,
@@ -606,6 +607,7 @@ class PanelModel:
         }
         self.auto_fiducials: bool = False
         self.export_drill: bool = False
+        self.export_profile: bool = False
 
     def all_leaf_ids(self) -> list[CellId]:
         leaves: list[CellId] = []
@@ -637,12 +639,20 @@ class PanelModel:
         mirror_x: bool,
     ) -> None:
         st = self.layer_settings[layer_id]
+        if layer_id == LayerId.PROFILE:
+            st.negative = False
+            st.mirror_x = False
+            return
         st.negative = bool(negative)
         st.mirror_x = bool(mirror_x)
 
     @property
     def has_drill(self) -> bool:
         return any(cell.drill is not None for cell in self.cells.values())
+
+    @property
+    def has_profile(self) -> bool:
+        return any(LayerId.PROFILE in cell.layers for cell in self.cells.values())
 
     @property
     def total_cells(self) -> int:
@@ -713,6 +723,9 @@ class PanelModel:
 
     def set_export_drill(self, enabled: bool) -> None:
         self.export_drill = bool(enabled)
+
+    def set_export_profile(self, enabled: bool) -> None:
+        self.export_profile = bool(enabled)
 
     def split_cell(self, cid: CellId, axis: SplitAxis) -> tuple[CellId, CellId]:
         """Разбить лист по горизонтали (верх/низ) или вертикали (лево|право)."""
@@ -1112,6 +1125,11 @@ class PanelModel:
         layout = self.compute_export_layout()
         if not layout.placements:
             raise ValueError("панель пуста: нечего сохранять")
+        if layer_id == LayerId.PROFILE:
+            return export_panel_profile_gerber(
+                layout.placements,
+                output_path=output_path,
+            )
         st = self.layer_settings[layer_id]
         return export_panel_gerber(
             layout.placements,
@@ -1137,7 +1155,7 @@ class PanelModel:
         populated = self.populated_layers()
         written: list[Path] = []
         for layer_id in ALL_LAYERS:
-            if layer_id not in populated:
+            if layer_id == LayerId.PROFILE or layer_id not in populated:
                 continue
             meta = LAYER_META[layer_id]
             out_gbr = folder / f"{stem}_{meta.file_suffix}.gbr"
@@ -1152,6 +1170,11 @@ class PanelModel:
                 fiducials=layout.fiducials,
             )
             written.append(out_gbr)
+
+        if self.export_profile:
+            out_profile = folder / f"{stem}_{LAYER_META[LayerId.PROFILE].file_suffix}.gbr"
+            export_panel_profile_gerber(layout.placements, output_path=out_profile)
+            written.append(out_profile)
 
         holes, slots = self.collect_panel_drill(layout)
         if holes:

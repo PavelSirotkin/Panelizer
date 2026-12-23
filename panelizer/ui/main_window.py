@@ -44,9 +44,10 @@ from .layer_dialog import LayerImportDialog
 __all__ = ["MainWindow", "resource_path"]
 
 _FILE_FILTER = (
-    "Gerber и Excellon (*.gbr *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gm1 *.ger *.art *.pho "
-    "*.drl *.xln *.exc *.txt);;"
-    "Файлы Gerber (*.gbr *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gm1 *.ger *.art *.pho);;"
+    "Gerber и Excellon (*.gbr *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gm1 *.gko *.gml "
+    "*.ger *.art *.pho *.drl *.xln *.exc *.txt);;"
+    "Файлы Gerber (*.gbr *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gm1 *.gko *.gml "
+    "*.ger *.art *.pho);;"
     "Файлы сверловки Excellon (*.drl *.xln *.exc *.txt);;"
     "Все файлы (*.*)"
 )
@@ -337,8 +338,17 @@ class MainWindow(QMainWindow):
         )
         self.drill_cb.toggled.connect(self.model.set_export_drill)
 
+        self.profile_cb = QCheckBox("Контур", card)
+        self.profile_cb.setToolTip(
+            "Сохранить Gerber обрезки (<имя>_profile.gbr) для ExcellonToG-Code: "
+            "CAD-контуры плат с внутренними вырезами, а для ячеек без контура — "
+            "прямоугольник по габариту"
+        )
+        self.profile_cb.toggled.connect(self._on_profile_export_changed)
+
         opts_row.addWidget(self.fiducials_cb)
         opts_row.addWidget(self.drill_cb)
+        opts_row.addWidget(self.profile_cb)
 
         card_layout.addWidget(self.export_btn)
         card_layout.addLayout(opts_row)
@@ -362,11 +372,14 @@ class MainWindow(QMainWindow):
         self._refresh_status()
 
     def _sync_layer_controls(self) -> None:
+        is_profile = self.model.active_layer == LayerId.PROFILE
         st = self.model.settings_for()
         self.negative_cb.blockSignals(True)
         self.mirror_cb.blockSignals(True)
-        self.negative_cb.setChecked(st.negative)
-        self.mirror_cb.setChecked(st.mirror_x)
+        self.negative_cb.setChecked(False if is_profile else st.negative)
+        self.mirror_cb.setChecked(False if is_profile else st.mirror_x)
+        self.negative_cb.setEnabled(not is_profile)
+        self.mirror_cb.setEnabled(not is_profile)
         self.negative_cb.blockSignals(False)
         self.mirror_cb.blockSignals(False)
 
@@ -378,9 +391,13 @@ class MainWindow(QMainWindow):
 
     def _refresh_layer_indicators(self) -> None:
         populated = self.model.populated_layers()
+        auto_profile_active = self.model.export_profile and self.model.occupied_count > 0
         for layer_id, radio in self.layer_radios.items():
             meta = LAYER_META[layer_id]
-            marker = "● " if layer_id in populated else "○ "
+            filled = layer_id in populated or (
+                layer_id == LayerId.PROFILE and auto_profile_active
+            )
+            marker = "● " if filled else "○ "
             radio.setText(f"{marker}{meta.label}")
 
     def _on_grid_changed(self) -> None:
@@ -396,6 +413,11 @@ class MainWindow(QMainWindow):
     def _on_fiducials_changed(self, checked: bool) -> None:
         self.model.set_auto_fiducials(checked)
         self.canvas.fit_view()
+        self._refresh_status()
+
+    def _on_profile_export_changed(self, checked: bool) -> None:
+        self.model.set_export_profile(checked)
+        self.canvas.update()
         self._refresh_status()
 
     def _on_layout_changed(self) -> None:
@@ -481,6 +503,8 @@ class MainWindow(QMainWindow):
 
         if any(isinstance(item, DrillSource) for item in loaded):
             self.drill_cb.setChecked(True)
+        if any(target == LayerId.PROFILE for _, target in active_items):
+            self.profile_cb.setChecked(True)
 
         # Если активный слой пуст, переключаемся на первый загруженный Gerber-слой.
         populated = self.model.populated_layers()

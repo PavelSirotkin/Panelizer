@@ -15,6 +15,7 @@ from panelizer.gerber_io import (
     FIDUCIAL_DIAMETER_MM,
     FIDUCIAL_MARGIN_MM,
     DrillHole,
+    DrillSlot,
     DrillSource,
     GerberSource,
 )
@@ -259,6 +260,54 @@ class TestLayoutAndSplitting:
         assert model.rotate_cell((0, 0), -90) == 90
         assert model.rotate_cell((0, 0), 270) == 0
 
+    def test_collect_panel_drill_applies_cell_rotation(self, tmp_path: Path) -> None:
+        """Независимый оракул для координат отверстий и слотов при повороте 90/180/270°."""
+        model = PanelModel(rows=1, cols=1)
+        model.set_export_drill(True)
+        top = _make_source("rect.gbr", 30.0, 10.0, ox=10.0, oy=20.0)
+        drill = DrillSource(
+            path=Path("d.drl"),
+            name="d.drl",
+            holes=(DrillHole(x_mm=12.0, y_mm=23.0, diameter_mm=0.8),),
+            slots=(DrillSlot(x1_mm=11.0, y1_mm=22.0, x2_mm=14.0, y2_mm=22.0, diameter_mm=1.0),),
+            origin_x_mm=11.0,
+            origin_y_mm=21.5,
+            width_mm=3.5,
+            height_mm=2.0,
+        )
+        model.cells[(0, 0)] = CellState(layers={LayerId.COPPER_TOP: top}, drill=drill)
+
+        # 90° CW: (x, y) -> (y, W - x) для W=30, H=10; локально hole=(2, 3), slot=(1, 2)-(4, 2)
+        model.rotate_cell((0, 0), 90)
+        written = model.export_bundle(tmp_path / "rot90")
+        assert (tmp_path / "rot90.drl") in written
+        assert (tmp_path / "rot90_slots.drl") in written
+
+        ex_h = ExcellonFile.open(str(tmp_path / "rot90.drl"))
+        assert len(ex_h.objects) == 1
+        assert (float(ex_h.objects[0].x), float(ex_h.objects[0].y)) == pytest.approx(
+            (3.0, 28.0), abs=1e-3
+        )
+        ex_s = ExcellonFile.open(str(tmp_path / "rot90_slots.drl"))
+        assert len(ex_s.objects) == 1
+        s_obj = ex_s.objects[0]
+        assert (float(s_obj.x1), float(s_obj.y1)) == pytest.approx((2.0, 29.0), abs=1e-3)
+        assert (float(s_obj.x2), float(s_obj.y2)) == pytest.approx((2.0, 26.0), abs=1e-3)
+
+        # 180°: (x, y) -> (W - x, H - y)
+        model.rotate_cell((0, 0), 90)
+        h180, s180 = model.collect_panel_drill(model.compute_export_layout())
+        assert (h180[0].x_mm, h180[0].y_mm) == pytest.approx((28.0, 7.0), abs=1e-3)
+        assert (s180[0].x1_mm, s180[0].y1_mm) == pytest.approx((29.0, 8.0), abs=1e-3)
+        assert (s180[0].x2_mm, s180[0].y2_mm) == pytest.approx((26.0, 8.0), abs=1e-3)
+
+        # 270° CW: (x, y) -> (H - y, x)
+        model.rotate_cell((0, 0), 90)
+        h270, s270 = model.collect_panel_drill(model.compute_export_layout())
+        assert (h270[0].x_mm, h270[0].y_mm) == pytest.approx((7.0, 2.0), abs=1e-3)
+        assert (s270[0].x1_mm, s270[0].y1_mm) == pytest.approx((8.0, 1.0), abs=1e-3)
+        assert (s270[0].x2_mm, s270[0].y2_mm) == pytest.approx((8.0, 4.0), abs=1e-3)
+
     def test_bundle_without_slots_does_not_create_slots_file(self, tmp_path: Path) -> None:
         model = PanelModel(rows=1, cols=1)
         model.set_export_drill(True)
@@ -434,3 +483,107 @@ class TestLayoutAndSplitting:
                 assert cand_s.fits_board is True
                 assert len(cand_s.drill.holes) == 0
                 assert len(cand_s.drill.slots) == expected_slot_count
+
+    def test_profile_export_gate_and_mixed_excellon_to_gcode_pipeline(
+        self, tmp_path: Path
+    ) -> None:
+        edge_samples = EXCELLON_TO_GCODE / "Samples"
+        kicad_edge = edge_samples / "simplified_periphery_board-Edge_Cuts.gbr"
+        altium_prof = edge_samples / "Материнка универсальная_Profile.gbr"
+        if not kicad_edge.exists() or not altium_prof.exists():
+            pytest.skip("ExcellonToG-Code samples not available")
+
+        model = PanelModel(rows=1, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
+        model.set_auto_fiducials(True)
+        model.set_export_drill(True)
+
+        # (0, 0): KiCad Edge_Cuts с дугами и внутренним вырезом, поворот 90° CW
+        model.set_selected(0, 0, True)
+        model.load_files_to_selected([kicad_edge])
+        model.rotate_cell((0, 0), 90)
+        model.clear_selection()
+
+        # (0, 1) разбита: сверху Altium Profile, снизу HLDI без контура (авто-прямоугольник)
+        top_id, bot_id = model.split_cell((0, 1), "horizontal")
+        model.set_selected_id(top_id, True)
+        model.load_files_to_selected([altium_prof])
+        model.clear_selection()
+
+        model.set_selected_id(bot_id, True)
+        model.load_files_to_selected(sorted(p for p in MULTI.glob("HLDI*") if p.is_file()))
+        model.clear_selection()
+
+        # По умолчанию export_profile=False -> _profile.gbr не создаётся
+        assert model.has_profile is True
+        written_off = model.export_bundle(tmp_path / "prof_off")
+        assert not any(p.name.endswith("_profile.gbr") for p in written_off)
+        assert not (tmp_path / "prof_off_profile.gbr").exists()
+
+        # Включаем export_profile=True -> создаётся _profile.gbr без реперных флэшей
+        model.set_export_profile(True)
+        written_on = model.export_bundle(tmp_path / "prof_on")
+        prof_path = tmp_path / "prof_on_profile.gbr"
+        assert prof_path in written_on
+        prof_text = prof_path.read_text(encoding="utf-8")
+        assert "%TF.FileFunction,Profile,NP*%" in prof_text
+        assert "%TF.FilePolarity,Positive*%" in prof_text
+        assert "D03*" not in prof_text
+
+        # Проверяем точное совпадение СК авто-прямоугольника HLDI (с отступом реперов +3.0 мм)
+        layout = model.compute_export_layout()
+        hldi_pl = next(pl for pl in layout.placements if pl.cell_id == bot_id)
+        holes, _ = model.collect_panel_drill(layout)
+        # Автореперы дают 4 угла; проверяем, что все отверстия HLDI внутри её прямоугольника
+        hldi_holes = [
+            h
+            for h in holes
+            if h.x_mm >= hldi_pl.content_x_mm - 0.1
+            and h.x_mm <= hldi_pl.content_x_mm + hldi_pl.content_w_mm + 0.1
+            and h.y_mm >= hldi_pl.content_y_mm - 0.1
+            and h.y_mm <= hldi_pl.content_y_mm + hldi_pl.content_h_mm + 0.1
+        ]
+        assert len(hldi_holes) >= 192
+
+        # Сквозная проверка через ExcellonToG-Code
+        import io
+
+        if str(EXCELLON_TO_GCODE) not in sys.path:
+            sys.path.insert(0, str(EXCELLON_TO_GCODE))
+        from core.gerber_parser import check_contour_closed, parse_gerber_outline
+        from core.outline_gcode import build_outline_section
+        from core.polygon_ops import classify_subpaths
+
+        segs, _unit, _bbox = parse_gerber_outline(str(prof_path))
+        assert segs
+        assert check_contour_closed(segs) is True
+
+        classified = classify_subpaths(segs)
+        outer = [c for c in classified if c["is_outer"]]
+        inner = [c for c in classified if not c["is_outer"]]
+        assert len(outer) == 3
+        assert all(c["depth"] == 0 for c in outer)
+        assert len(inner) == 1
+        assert inner[0]["depth"] == 1
+
+        buf = io.StringIO()
+        build_outline_section(
+            buf,
+            segs,
+            prof_path.name,
+            {"safe_z": 5.0, "drill_z": -1.8, "rapid_rate": 500, "mill_feed": 60, "feed_rate": 100},
+            {
+                "tool_diameter": 1.5,
+                "depth_per_pass": 0.9,
+                "n_tabs": 4,
+                "tab_width": 3.0,
+                "tab_height": 0.8,
+                "direction": "CCW",
+            },
+        )
+        gcode = buf.getvalue()
+        assert "Skipped subpath" not in gcode
+        assert "Error:" not in gcode
+        assert "inner cutout" in gcode
+        assert "outer contour" in gcode
+        assert gcode.index("inner cutout") < gcode.index("outer contour")
+        assert "Tab" in gcode or "tab" in gcode

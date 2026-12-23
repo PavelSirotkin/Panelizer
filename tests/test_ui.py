@@ -42,7 +42,8 @@ def test_window_title_version_and_controls(qtbot: QtBot) -> None:
     assert win.model.cols == 1
     assert win.model.selected == {(0, 0)}
     assert hasattr(win, "rotate_btn")
-    assert len(win.layer_radios) == 6
+    assert hasattr(win, "profile_cb")
+    assert len(win.layer_radios) == 7
     assert not hasattr(win, "neg_margin_spin")
     assert not hasattr(win, "apply_btn")
     assert "Размер панели: —" in win.size_label.text()
@@ -224,6 +225,44 @@ def test_rotate_button_shortcut_and_render(qtbot: QtBot) -> None:
                 win.negative_cb.setChecked(neg)
                 win.mirror_cb.setChecked(mir)
                 win.canvas.repaint()
+
+
+def test_profile_layer_ui_controls_and_auto_rect_preview(
+    qtbot: QtBot, tmp_path: Path
+) -> None:
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1280, 780)
+    win.show()
+    qtbot.waitExposed(win)
+
+    base_min_w = win.minimumSizeHint().width()
+    if QApplication.platformName() != "offscreen":
+        assert base_min_w <= 1280
+    assert win.profile_cb.isChecked() is False
+
+    # Загружаем HLDI без CAD-контура и включаем экспорт контура -> авто-прямоугольник
+    hldi = sorted(p for p in MULTI.glob("HLDI*") if p.is_file())
+    assert win.load_files_into_selected(hldi) is True
+    assert win.profile_cb.isChecked() is False
+    win.profile_cb.setChecked(True)
+    assert "●" in win.layer_radios[LayerId.PROFILE].text()
+    assert win.minimumSizeHint().width() <= base_min_w + 10
+
+    # На вкладке «Контур» Негатив и Зеркально заблокированы
+    win.layer_radios[LayerId.PROFILE].setChecked(True)
+    assert win.negative_cb.isEnabled() is False
+    assert win.mirror_cb.isEnabled() is False
+    win.canvas.repaint()
+
+    # Возврат на медь снова включает чекбоксы
+    win.layer_radios[LayerId.COPPER_TOP].setChecked(True)
+    assert win.negative_cb.isEnabled() is True
+    assert win.mirror_cb.isEnabled() is True
+
+    # Экспорт создаёт _profile.gbr
+    assert win.export_panel_to_file(tmp_path / "ui_prof") is True
+    assert (tmp_path / "ui_prof_profile.gbr").exists()
 
 
 def test_export_warns_when_drill_enabled_without_loaded_excellon(

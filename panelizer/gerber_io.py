@@ -33,6 +33,7 @@ __all__ = [
     "GerberSource",
     "detect_file_kind",
     "export_panel_gerber",
+    "export_panel_profile_gerber",
     "load_excellon_source",
     "load_gerber_source",
     "merge_drill_sources",
@@ -1319,6 +1320,86 @@ def export_panel_gerber(
         # В gerbonara 1.6.3 'G75' пишется без '*', плюс пишем корректные X2-атрибуты слоя.
         dest.write_text(
             _inject_x2_header(raw, layer_id, negative=negative),
+            encoding="utf-8",
+        )
+
+    return panel
+
+
+def _make_rect_outline_objects(
+    x0_mm: float,
+    y0_mm: float,
+    width_mm: float,
+    height_mm: float,
+    line_width_mm: float = 0.1,
+) -> list[go.Line]:
+    x1_mm = x0_mm + width_mm
+    y1_mm = y0_mm + height_mm
+    aperture = ap.CircleAperture(diameter=line_width_mm, unit=MM)
+    corners = (
+        (x0_mm, y0_mm),
+        (x1_mm, y0_mm),
+        (x1_mm, y1_mm),
+        (x0_mm, y1_mm),
+    )
+    return [
+        go.Line(
+            x1=corners[i][0],
+            y1=corners[i][1],
+            x2=corners[(i + 1) % 4][0],
+            y2=corners[(i + 1) % 4][1],
+            aperture=copy.deepcopy(aperture),
+            polarity_dark=True,
+            unit=MM,
+        )
+        for i in range(4)
+    ]
+
+
+def export_panel_profile_gerber(
+    placements: Iterable[Any],
+    output_path: Path | str | None = None,
+) -> GerberFile:
+    """Собрать RS-274X контур обрезки панели (без реперов, позитив, вид сверху)."""
+    all_objects: list[Any] = []
+    for placement in placements:
+        cell = placement.cell
+        if cell.is_empty:
+            continue
+        profile_src = cell.layer(LayerId.PROFILE)
+        if profile_src is not None:
+            all_objects.extend(
+                transform_cell_objects(
+                    profile_src,
+                    ref_origin_x_mm=cell.origin_x_mm,
+                    ref_origin_y_mm=cell.origin_y_mm,
+                    ref_width_mm=cell.raw_width_mm,
+                    ref_height_mm=cell.raw_height_mm,
+                    negative=False,
+                    rotation_deg=cell.rotation_deg,
+                    offset_x_mm=placement.content_x_mm,
+                    offset_y_mm=placement.content_y_mm,
+                )
+            )
+        elif placement.content_w_mm > 0.0 and placement.content_h_mm > 0.0:
+            all_objects.extend(
+                _make_rect_outline_objects(
+                    placement.content_x_mm,
+                    placement.content_y_mm,
+                    placement.content_w_mm,
+                    placement.content_h_mm,
+                )
+            )
+
+    panel = GerberFile(objects=all_objects, import_settings=None)
+    panel.dedup_apertures(EXPORT_SETTINGS)
+
+    if output_path is not None:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        raw = panel.write_to_bytes(settings=EXPORT_SETTINGS, drop_comments=True).decode("utf-8")
+        dest.write_text(
+            _inject_x2_header(raw, LayerId.PROFILE, negative=False),
             encoding="utf-8",
         )
 

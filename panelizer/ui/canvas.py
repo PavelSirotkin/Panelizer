@@ -17,7 +17,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QMenu, QWidget
 
 from panelizer.gerber_io import FIDUCIAL_DIAMETER_MM
-from panelizer.layers import LAYER_META
+from panelizer.layers import LAYER_META, LayerId
 from panelizer.model import (
     CellId,
     CellPath,
@@ -278,7 +278,11 @@ class PanelCanvas(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def _paint_fiducials(self, painter: QPainter, layout: PanelLayout) -> None:
-        mirror = self.model.settings_for().mirror_x
+        mirror = (
+            False
+            if self.model.active_layer == LayerId.PROFILE
+            else self.model.settings_for().mirror_x
+        )
         radius_px = max(3.5, (FIDUCIAL_DIAMETER_MM / 2.0) * self._scale)
         ring_px = radius_px + 2.5
         cross_px = radius_px + 5.0
@@ -301,11 +305,14 @@ class PanelCanvas(QWidget):
 
     def _paint_cell(self, painter: QPainter, layout: PanelLayout, pl: CellPlacement) -> None:
         active = self.model.active_layer
+        is_profile = active == LayerId.PROFILE
         settings = self.model.settings_for(active)
+        use_mirror = False if is_profile else settings.mirror_x
+        use_negative = False if is_profile else settings.negative
         meta = LAYER_META[active]
         cell_rect = self._world_to_screen_rect(
             layout, pl.cell_x_mm, pl.cell_y_mm, pl.cell_w_mm, pl.cell_h_mm,
-            mirror_x=settings.mirror_x,
+            mirror_x=use_mirror,
         )
         cell = pl.cell
         cid = pl.cell_id
@@ -332,7 +339,16 @@ class PanelCanvas(QWidget):
             painter.drawRoundedRect(cell_rect, 3.0, 3.0)
 
             layer_src = cell.layer(active)
-            if layer_src is None and cell.drill is None:
+            auto_rect = is_profile and layer_src is None and self.model.export_profile
+            content_rect = self._world_to_screen_rect(
+                layout,
+                pl.content_x_mm,
+                pl.content_y_mm,
+                pl.content_w_mm,
+                pl.content_h_mm,
+                mirror_x=use_mirror,
+            )
+            if layer_src is None and cell.drill is None and not auto_rect:
                 if cell_rect.width() >= 48.0 and cell_rect.height() >= 26.0:
                     font = QFont(self.font())
                     font.setPointSize(max(7, min(10, int(cell_rect.height() / 7))))
@@ -340,36 +356,36 @@ class PanelCanvas(QWidget):
                     painter.setPen(_EMPTY_TEXT)
                     painter.drawText(cell_rect, Qt.AlignmentFlag.AlignCenter, "нет слоя")
             else:
-                content_rect = self._world_to_screen_rect(
-                    layout,
-                    pl.content_x_mm,
-                    pl.content_y_mm,
-                    pl.content_w_mm,
-                    pl.content_h_mm,
-                    mirror_x=settings.mirror_x,
-                )
-                image = self.renderer.render(
-                    layer_src,
-                    drill=cell.drill,
-                    ref_origin_x_mm=cell.origin_x_mm,
-                    ref_origin_y_mm=cell.origin_y_mm,
-                    ref_width_mm=cell.raw_width_mm,
-                    ref_height_mm=cell.raw_height_mm,
-                    layer_color=QColor(meta.color_hex),
-                    mirror_x=settings.mirror_x,
-                    negative=settings.negative,
-                    rotation_deg=cell.rotation_deg,
-                )
-                painter.drawImage(content_rect, image)
+                if layer_src is not None or cell.drill is not None:
+                    image = self.renderer.render(
+                        layer_src,
+                        drill=cell.drill,
+                        ref_origin_x_mm=cell.origin_x_mm,
+                        ref_origin_y_mm=cell.origin_y_mm,
+                        ref_width_mm=cell.raw_width_mm,
+                        ref_height_mm=cell.raw_height_mm,
+                        layer_color=QColor(meta.color_hex),
+                        mirror_x=use_mirror,
+                        negative=use_negative,
+                        rotation_deg=cell.rotation_deg,
+                        min_stroke_px=5.0 if is_profile else 0.0,
+                    )
+                    painter.drawImage(content_rect, image)
+                if auto_rect:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor(meta.color_hex), 1.8, Qt.PenStyle.DashLine))
+                    painter.drawRect(content_rect)
 
             flags: list[str] = []
+            if auto_rect:
+                flags.append("АВТО")
             if cell.drill is not None:
                 flags.append("СВ")
             if cell.rotation_deg != 0:
                 flags.append(f"{cell.rotation_deg}°")
-            if settings.negative and layer_src is not None:
+            if use_negative and layer_src is not None:
                 flags.append("НЕГ")
-            if settings.mirror_x:
+            if use_mirror:
                 flags.append("ЗЕРК")
             if flags and cell_rect.width() >= 48.0 and cell_rect.height() >= 28.0:
                 badge = " · ".join(flags)

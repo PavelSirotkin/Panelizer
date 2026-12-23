@@ -43,6 +43,7 @@ class _RenderKey:
     mirror_x: bool
     negative: bool
     rotation_deg: int
+    min_stroke_px: float
     width_px: int
     height_px: int
 
@@ -99,6 +100,7 @@ def _draw_primitive(
     copper: QColor,
     substrate: QColor,
     negative: bool,
+    min_stroke_mm: float = 0.0,
 ) -> None:
     is_dark = bool(prim.polarity_dark)
     if negative:
@@ -134,7 +136,8 @@ def _draw_primitive(
         width = float(prim.width)
         if width <= 0.0:
             return
-        pen = QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        draw_width = max(width, min_stroke_mm)
+        pen = QPen(color, draw_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawLine(
@@ -147,6 +150,7 @@ def _draw_primitive(
         width = float(prim.width)
         if width <= 0.0:
             return
+        draw_width = max(width, min_stroke_mm)
         pts = _arc_points(
             float(prim.x1),
             float(prim.y1),
@@ -161,7 +165,7 @@ def _draw_primitive(
             path.lineTo(px, py)
         pen = QPen(
             color,
-            width,
+            draw_width,
             Qt.PenStyle.SolidLine,
             Qt.PenCapStyle.RoundCap,
             Qt.PenJoinStyle.RoundJoin,
@@ -236,6 +240,7 @@ class CellRenderer:
         mirror_x: bool = False,
         negative: bool = False,
         rotation_deg: int = 0,
+        min_stroke_px: float = 0.0,
         max_px: int = MAX_IMAGE_DIM_PX,
     ) -> QImage:
         """Вернуть QImage ячейки в единой опорной рамке с учётом цвета слоя и сверловки."""
@@ -273,6 +278,7 @@ class CellRenderer:
             mirror_x=mirror_x,
             negative=use_negative,
             rotation_deg=rot,
+            min_stroke_px=round(min_stroke_px, 2),
             width_px=width_px,
             height_px=height_px,
         )
@@ -308,6 +314,7 @@ class CellRenderer:
         painter.setTransform(transform)
 
         if source is not None:
+            min_stroke_mm = (min_stroke_px / scale) if min_stroke_px > 0.0 else 0.0
             painter.save()
             painter.translate(source.origin_x_mm - rox, source.origin_y_mm - roy)
             for prim in self._get_primitives(source):
@@ -317,6 +324,7 @@ class CellRenderer:
                     copper=layer_color,
                     substrate=SUBSTRATE_COLOR,
                     negative=use_negative,
+                    min_stroke_mm=min_stroke_mm,
                 )
             painter.restore()
 
