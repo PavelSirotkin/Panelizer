@@ -11,3 +11,4 @@ dist-nuitka/
 *.egg-info/
 .venv/
 _build_flavor.py
+Output/
