@@ -32,12 +32,16 @@ SAMPLE_SMALL = ROOT / "samples" / "DipTrace" / "1 - Верхний.gbr"
 
 
 def test_window_title_version_and_controls(qtbot: QtBot) -> None:
-    assert VERSION == "0.2"
+    assert VERSION == "0.3"
     win = MainWindow()
     qtbot.addWidget(win)
     assert VERSION in win.windowTitle()
     assert not win.windowIcon().isNull()
     assert not win.export_btn.isEnabled()
+    assert win.model.rows == 1
+    assert win.model.cols == 1
+    assert win.model.selected == {(0, 0)}
+    assert hasattr(win, "rotate_btn")
     assert len(win.layer_radios) == 6
     assert not hasattr(win, "neg_margin_spin")
     assert not hasattr(win, "apply_btn")
@@ -152,7 +156,8 @@ def test_grid_controls_multi_bundle_and_export(qtbot: QtBot, tmp_path: Path) -> 
     win.cols_spin.setValue(2)
     win.gap_x_spin.setValue(2.0)
 
-    # Короткий клик ЛКМ выбирает ячейку (0, 0)
+    # Короткий клик ЛКМ снимает и снова выбирает ячейку (0, 0)
+    win.model.clear_selection()
     rect = win.canvas.cell_screen_rect(0, 0)
     assert rect is not None
     pt = QPoint(int(rect.center().x()), int(rect.center().y()))
@@ -180,7 +185,7 @@ def test_grid_controls_multi_bundle_and_export(qtbot: QtBot, tmp_path: Path) -> 
     assert "Маска Н" in win.hover_label.text()
     assert "отв." in win.hover_label.text()
 
-    # Экспорт комплекта (4 .gbr + 1 .drl)
+    # Экспорт комплекта (4 .gbr + 1 .drl; у Carriage слотов нет)
     win.fiducials_cb.setChecked(True)
     assert win.export_panel_to_file(tmp_path / "panel") is True
     for suffix in ("copper_top", "copper_bot", "mask_top", "mask_bot"):
@@ -188,6 +193,37 @@ def test_grid_controls_multi_bundle_and_export(qtbot: QtBot, tmp_path: Path) -> 
         assert gbr.exists()
         assert GerberFile.open(str(gbr)).bounding_box(unit=MM) is not None
     assert (tmp_path / "panel.drl").exists()
+    assert not (tmp_path / "panel_slots.drl").exists()
+
+
+def test_rotate_button_shortcut_and_render(qtbot: QtBot) -> None:
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1160, 780)
+    win.show()
+    qtbot.waitExposed(win)
+
+    carriage = sorted(p for p in MULTI.glob("Carriage*") if p.is_file())
+    assert win.load_files_into_selected(carriage) is True
+    orig_w = win.model.cell_at(0, 0).effective_width_mm
+    orig_h = win.model.cell_at(0, 0).effective_height_mm
+
+    win.model.set_selected(0, 0, True)
+    win.rotate_btn.click()
+    assert win.model.cell_at(0, 0).rotation_deg == 90
+    assert win.model.cell_at(0, 0).effective_width_mm == pytest.approx(orig_h)
+    assert win.model.cell_at(0, 0).effective_height_mm == pytest.approx(orig_w)
+    win._on_cell_hovered((0, 0))
+    assert "↻ 90°" in win.hover_label.text()
+
+    for expected in (180, 270, 0):
+        win._rotate_selected()
+        assert win.model.cell_at(0, 0).rotation_deg == expected
+        for neg in (False, True):
+            for mir in (False, True):
+                win.negative_cb.setChecked(neg)
+                win.mirror_cb.setChecked(mir)
+                win.canvas.repaint()
 
 
 def test_export_warns_when_drill_enabled_without_loaded_excellon(
@@ -279,7 +315,7 @@ def test_lmb_drag_pans_without_toggling_selection(qtbot: QtBot) -> None:
     assert canvas._user_adjusted_view is True
     assert abs((canvas._pan.x() - pan_before.x()) - 60.0) <= 1.0
     assert abs((canvas._pan.y() - pan_before.y()) - 40.0) <= 1.0
-    assert win.model.selected == set()
+    assert win.model.selected == {(0, 0)}
 
 
 def test_resize_keeps_grid_centered(qtbot: QtBot) -> None:
@@ -322,6 +358,9 @@ def test_split_and_merge_subcells_in_ui(qtbot: QtBot) -> None:
     win.show()
     qtbot.waitExposed(win)
 
+    win.rows_spin.setValue(2)
+    win.cols_spin.setValue(2)
+    win.model.clear_selection()
     top_id, bot_id = win.model.split_cell((0, 1), "horizontal")
     win.canvas.layout_changed.emit()
     assert "Занято: 0 / 5" in win.counts_label.text()

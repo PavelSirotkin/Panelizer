@@ -38,10 +38,12 @@ __all__ = [
     "merge_drill_sources",
     "mirror_object_x",
     "read_gerber_text",
+    "rotate_object_cw",
     "transform_cell_drill",
     "transform_cell_objects",
     "write_fiducials_excellon",
     "write_panel_excellon",
+    "write_panel_slots_excellon",
 ]
 
 EXPORT_SETTINGS = FileSettings(unit=MM, number_format=(4, 6))
@@ -604,31 +606,372 @@ def merge_drill_sources(sources: Sequence[DrillSource]) -> DrillSource:
     )
 
 
+def _normalize_rotation(angle_deg: int) -> int:
+    if angle_deg % 90 != 0:
+        raise ValueError(f"угол поворота должен быть кратен 90° (получено {angle_deg}°)")
+    return angle_deg % 360
+
+
+def _rotate_point_cw(
+    x: float,
+    y: float,
+    width_mm: float,
+    height_mm: float,
+    angle_deg: int,
+) -> tuple[float, float]:
+    angle = _normalize_rotation(angle_deg)
+    if angle == 0:
+        return (x, y)
+    if angle == 90:
+        return (y, width_mm - x)
+    if angle == 180:
+        return (width_mm - x, height_mm - y)
+    return (height_mm - y, x)
+
+
+def _rotate_vector_cw(dx: float, dy: float, angle_deg: int) -> tuple[float, float]:
+    angle = _normalize_rotation(angle_deg)
+    if angle == 0:
+        return (dx, dy)
+    if angle == 90:
+        return (dy, -dx)
+    if angle == 180:
+        return (-dx, -dy)
+    return (-dy, dx)
+
+
+def _rotate_arc_centers_cw(
+    arc_centers: list[tuple[bool, tuple[float, float]] | None] | None,
+    width_mm: float,
+    height_mm: float,
+    angle_deg: int,
+) -> list[tuple[bool, tuple[float, float]] | None] | None:
+    if arc_centers is None:
+        return None
+    rotated: list[tuple[bool, tuple[float, float]] | None] = []
+    for entry in arc_centers:
+        if entry is None or entry[1][0] is None or entry[1][1] is None:
+            rotated.append(None)
+        else:
+            clockwise, (cx, cy) = entry
+            nx, ny = _rotate_point_cw(float(cx), float(cy), width_mm, height_mm, angle_deg)
+            rotated.append((bool(clockwise), (nx, ny)))
+    return rotated
+
+
+def _rotate_aperture_cw(aperture: Any, angle_deg: int) -> Any:
+    angle = _normalize_rotation(angle_deg)
+    copied = copy.deepcopy(aperture)
+    if angle == 0 or isinstance(copied, ap.CircleAperture):
+        return copied
+    if isinstance(copied, (ap.RectangleAperture, ap.ObroundAperture)):
+        if angle in (90, 270):
+            return dataclasses.replace(copied, w=copied.h, h=copied.w)
+        return copied
+    if isinstance(copied, ap.PolygonAperture):
+        return dataclasses.replace(
+            copied,
+            rotation=(float(copied.rotation) - math.radians(angle)) % (2.0 * math.pi),
+        )
+    return copied
+
+
+def _rotate_primitive_cw(
+    primitive: Any,
+    width_mm: float,
+    height_mm: float,
+    angle_deg: int,
+) -> Any | None:
+    angle = _normalize_rotation(angle_deg)
+    polarity = bool(primitive.polarity_dark)
+
+    if isinstance(primitive, gp.Circle):
+        diameter = 2.0 * float(primitive.r)
+        if diameter <= 0.0:
+            return None
+        nx, ny = _rotate_point_cw(
+            float(primitive.x), float(primitive.y), width_mm, height_mm, angle
+        )
+        return go.Flash(
+            x=nx,
+            y=ny,
+            aperture=ap.CircleAperture(diameter=diameter, unit=MM),
+            polarity_dark=polarity,
+            unit=MM,
+        )
+
+    if isinstance(primitive, gp.Rectangle):
+        w = float(primitive.w)
+        h = float(primitive.h)
+        if w <= 0.0 or h <= 0.0:
+            return None
+        nx, ny = _rotate_point_cw(
+            float(primitive.x), float(primitive.y), width_mm, height_mm, angle
+        )
+        rotation = float(primitive.rotation) - math.radians(angle)
+        if abs(math.sin(rotation)) < 1e-12:
+            return go.Flash(
+                x=nx,
+                y=ny,
+                aperture=ap.RectangleAperture(w=w, h=h, unit=MM),
+                polarity_dark=polarity,
+                unit=MM,
+            )
+        if abs(math.cos(rotation)) < 1e-12:
+            return go.Flash(
+                x=nx,
+                y=ny,
+                aperture=ap.RectangleAperture(w=h, h=w, unit=MM),
+                polarity_dark=polarity,
+                unit=MM,
+            )
+        half_w, half_h = w / 2.0, h / 2.0
+        cos_r, sin_r = math.cos(rotation), math.sin(rotation)
+        corners = [
+            (
+                nx + lx * cos_r - ly * sin_r,
+                ny + lx * sin_r + ly * cos_r,
+            )
+            for lx, ly in (
+                (-half_w, -half_h),
+                (half_w, -half_h),
+                (half_w, half_h),
+                (-half_w, half_h),
+            )
+        ]
+        return go.Region(outline=corners, polarity_dark=polarity, unit=MM)
+
+    if isinstance(primitive, gp.Line):
+        width = float(primitive.width)
+        if width <= 0.0:
+            return None
+        nx1, ny1 = _rotate_point_cw(
+            float(primitive.x1), float(primitive.y1), width_mm, height_mm, angle
+        )
+        nx2, ny2 = _rotate_point_cw(
+            float(primitive.x2), float(primitive.y2), width_mm, height_mm, angle
+        )
+        return go.Line(
+            x1=nx1,
+            y1=ny1,
+            x2=nx2,
+            y2=ny2,
+            aperture=ap.CircleAperture(diameter=width, unit=MM),
+            polarity_dark=polarity,
+            unit=MM,
+        )
+
+    if isinstance(primitive, gp.Arc):
+        width = float(primitive.width)
+        if width <= 0.0:
+            return None
+        nx1, ny1 = _rotate_point_cw(
+            float(primitive.x1), float(primitive.y1), width_mm, height_mm, angle
+        )
+        nx2, ny2 = _rotate_point_cw(
+            float(primitive.x2), float(primitive.y2), width_mm, height_mm, angle
+        )
+        ncx, ncy = _rotate_point_cw(
+            float(primitive.cx), float(primitive.cy), width_mm, height_mm, angle
+        )
+        return go.Arc(
+            x1=nx1,
+            y1=ny1,
+            x2=nx2,
+            y2=ny2,
+            cx=ncx - nx1,
+            cy=ncy - ny1,
+            clockwise=bool(primitive.clockwise),
+            aperture=ap.CircleAperture(diameter=width, unit=MM),
+            polarity_dark=polarity,
+            unit=MM,
+        )
+
+    if isinstance(primitive, gp.ArcPoly):
+        outline = [
+            _rotate_point_cw(float(x), float(y), width_mm, height_mm, angle)
+            for x, y in primitive.outline
+        ]
+        arc_centers = _rotate_arc_centers_cw(
+            primitive.arc_centers, width_mm, height_mm, angle
+        )
+        return go.Region(
+            outline=outline,
+            arc_centers=arc_centers,
+            polarity_dark=polarity,
+            unit=MM,
+        )
+
+    raise GerberLoadError(
+        f"неподдержанный примитив при повороте: {type(primitive).__name__}"
+    )
+
+
+def rotate_object_cw(
+    obj: Any,
+    width_mm: float,
+    height_mm: float,
+    angle_deg: int,
+) -> list[Any]:
+    """Повернуть один объект gerbonara по часовой стрелке на кратный 90° угол."""
+    angle = _normalize_rotation(angle_deg)
+    mm_obj = _to_mm(obj)
+    if angle == 0:
+        return [mm_obj]
+
+    if isinstance(mm_obj, go.Line):
+        if isinstance(mm_obj.aperture, (ap.ApertureMacroInstance, ap.PolygonAperture)):
+            result = []
+            for prim in mm_obj.to_primitives(unit=MM):
+                converted = _rotate_primitive_cw(prim, width_mm, height_mm, angle)
+                if converted is not None:
+                    result.append(converted)
+            return result
+        nx1, ny1 = _rotate_point_cw(
+            float(mm_obj.x1), float(mm_obj.y1), width_mm, height_mm, angle
+        )
+        nx2, ny2 = _rotate_point_cw(
+            float(mm_obj.x2), float(mm_obj.y2), width_mm, height_mm, angle
+        )
+        return [
+            go.Line(
+                x1=nx1,
+                y1=ny1,
+                x2=nx2,
+                y2=ny2,
+                aperture=_rotate_aperture_cw(mm_obj.aperture, angle),
+                polarity_dark=bool(mm_obj.polarity_dark),
+                unit=MM,
+            )
+        ]
+
+    if isinstance(mm_obj, go.Arc):
+        nx1, ny1 = _rotate_point_cw(
+            float(mm_obj.x1), float(mm_obj.y1), width_mm, height_mm, angle
+        )
+        nx2, ny2 = _rotate_point_cw(
+            float(mm_obj.x2), float(mm_obj.y2), width_mm, height_mm, angle
+        )
+        ncx, ncy = _rotate_vector_cw(float(mm_obj.cx), float(mm_obj.cy), angle)
+        return [
+            go.Arc(
+                x1=nx1,
+                y1=ny1,
+                x2=nx2,
+                y2=ny2,
+                cx=ncx,
+                cy=ncy,
+                clockwise=bool(mm_obj.clockwise),
+                aperture=_rotate_aperture_cw(mm_obj.aperture, angle),
+                polarity_dark=bool(mm_obj.polarity_dark),
+                unit=MM,
+            )
+        ]
+
+    if isinstance(mm_obj, go.Region):
+        outline = [
+            _rotate_point_cw(float(x), float(y), width_mm, height_mm, angle)
+            for x, y in mm_obj.outline
+        ]
+        arc_centers = _rotate_arc_centers_cw(
+            mm_obj.arc_centers, width_mm, height_mm, angle
+        )
+        return [
+            go.Region(
+                outline=outline,
+                arc_centers=arc_centers,
+                polarity_dark=bool(mm_obj.polarity_dark),
+                unit=MM,
+            )
+        ]
+
+    if isinstance(mm_obj, go.Flash):
+        aperture = mm_obj.aperture
+        if isinstance(
+            aperture,
+            (
+                ap.CircleAperture,
+                ap.RectangleAperture,
+                ap.ObroundAperture,
+                ap.PolygonAperture,
+            ),
+        ):
+            nx, ny = _rotate_point_cw(
+                float(mm_obj.x), float(mm_obj.y), width_mm, height_mm, angle
+            )
+            return [
+                go.Flash(
+                    x=nx,
+                    y=ny,
+                    aperture=_rotate_aperture_cw(aperture, angle),
+                    polarity_dark=bool(mm_obj.polarity_dark),
+                    unit=MM,
+                )
+            ]
+        result = []
+        for prim in mm_obj.to_primitives(unit=MM):
+            converted = _rotate_primitive_cw(prim, width_mm, height_mm, angle)
+            if converted is not None:
+                result.append(converted)
+        return result
+
+    raise GerberLoadError(f"неподдержанный объект при повороте: {type(mm_obj).__name__}")
+
+
 def transform_cell_drill(
     drill: DrillSource,
     *,
     ref_origin_x_mm: float,
     ref_origin_y_mm: float,
+    ref_width_mm: float = 0.0,
+    ref_height_mm: float = 0.0,
+    rotation_deg: int = 0,
     offset_x_mm: float,
     offset_y_mm: float,
 ) -> tuple[list[DrillHole], list[DrillSlot]]:
     """Перевести отверстия и пазы одной ячейки в координаты панели (вид сверху)."""
-    dx = offset_x_mm - ref_origin_x_mm
-    dy = offset_y_mm - ref_origin_y_mm
-    out_holes = [
-        DrillHole(x_mm=h.x_mm + dx, y_mm=h.y_mm + dy, diameter_mm=h.diameter_mm)
-        for h in drill.holes
-    ]
-    out_slots = [
-        DrillSlot(
-            x1_mm=s.x1_mm + dx,
-            y1_mm=s.y1_mm + dy,
-            x2_mm=s.x2_mm + dx,
-            y2_mm=s.y2_mm + dy,
-            diameter_mm=s.diameter_mm,
+    angle = _normalize_rotation(rotation_deg)
+    out_holes: list[DrillHole] = []
+    for h in drill.holes:
+        rx, ry = _rotate_point_cw(
+            h.x_mm - ref_origin_x_mm,
+            h.y_mm - ref_origin_y_mm,
+            ref_width_mm,
+            ref_height_mm,
+            angle,
         )
-        for s in drill.slots
-    ]
+        out_holes.append(
+            DrillHole(
+                x_mm=rx + offset_x_mm,
+                y_mm=ry + offset_y_mm,
+                diameter_mm=h.diameter_mm,
+            )
+        )
+    out_slots: list[DrillSlot] = []
+    for s in drill.slots:
+        rx1, ry1 = _rotate_point_cw(
+            s.x1_mm - ref_origin_x_mm,
+            s.y1_mm - ref_origin_y_mm,
+            ref_width_mm,
+            ref_height_mm,
+            angle,
+        )
+        rx2, ry2 = _rotate_point_cw(
+            s.x2_mm - ref_origin_x_mm,
+            s.y2_mm - ref_origin_y_mm,
+            ref_width_mm,
+            ref_height_mm,
+            angle,
+        )
+        out_slots.append(
+            DrillSlot(
+                x1_mm=rx1 + offset_x_mm,
+                y1_mm=ry1 + offset_y_mm,
+                x2_mm=rx2 + offset_x_mm,
+                y2_mm=ry2 + offset_y_mm,
+                diameter_mm=s.diameter_mm,
+            )
+        )
     return out_holes, out_slots
 
 
@@ -849,10 +1192,12 @@ def transform_cell_objects(
     ref_width_mm: float,
     ref_height_mm: float,
     negative: bool,
+    rotation_deg: int = 0,
     offset_x_mm: float,
     offset_y_mm: float,
 ) -> list[Any]:
     """Подготовить объекты одного слоя ячейки в единой опорной рамке панели."""
+    angle = _normalize_rotation(rotation_deg)
     shift_x = source.origin_x_mm - ref_origin_x_mm
     shift_y = source.origin_y_mm - ref_origin_y_mm
 
@@ -876,6 +1221,12 @@ def transform_cell_objects(
         )
         background.polarity_dark = True
         objects.insert(0, background)
+
+    if angle != 0:
+        rotated: list[Any] = []
+        for obj in objects:
+            rotated.extend(rotate_object_cw(obj, ref_width_mm, ref_height_mm, angle))
+        objects = rotated
 
     if offset_x_mm != 0.0 or offset_y_mm != 0.0:
         for obj in objects:
@@ -928,9 +1279,10 @@ def export_panel_gerber(
                 source,
                 ref_origin_x_mm=cell.origin_x_mm,
                 ref_origin_y_mm=cell.origin_y_mm,
-                ref_width_mm=cell.effective_width_mm,
-                ref_height_mm=cell.effective_height_mm,
+                ref_width_mm=cell.raw_width_mm,
+                ref_height_mm=cell.raw_height_mm,
                 negative=negative,
+                rotation_deg=cell.rotation_deg,
                 offset_x_mm=placement.content_x_mm,
                 offset_y_mm=placement.content_y_mm,
             )
@@ -975,10 +1327,9 @@ def export_panel_gerber(
 
 def write_panel_excellon(
     holes: Sequence[DrillHole],
-    slots: Sequence[DrillSlot],
     output_path: Path | str,
 ) -> Path:
-    """Записать общий Excellon-файл (отверстия и пазы G85) в мм с точками."""
+    """Записать Excellon-файл круглых отверстий (без пазов) в мм с точками."""
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -986,11 +1337,6 @@ def write_panel_excellon(
     for hole in holes:
         key = round(float(hole.diameter_mm), 4)
         by_tool.setdefault(key, []).append(f"X{hole.x_mm:.4f}Y{hole.y_mm:.4f}")
-    for slot in slots:
-        key = round(float(slot.diameter_mm), 4)
-        by_tool.setdefault(key, []).append(
-            f"X{slot.x1_mm:.4f}Y{slot.y1_mm:.4f}G85X{slot.x2_mm:.4f}Y{slot.y2_mm:.4f}"
-        )
 
     sorted_diams = sorted(by_tool)
     lines = [
@@ -1011,6 +1357,42 @@ def write_panel_excellon(
     return dest
 
 
+def write_panel_slots_excellon(
+    slots: Sequence[DrillSlot],
+    output_path: Path | str,
+) -> Path:
+    """Записать Excellon-файл слотов (G00/M15/G01/M16) в мм с точками."""
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    by_tool: dict[float, list[DrillSlot]] = {}
+    for slot in slots:
+        key = round(float(slot.diameter_mm), 4)
+        by_tool.setdefault(key, []).append(slot)
+
+    sorted_diams = sorted(by_tool)
+    lines = [
+        "M48",
+        ";Panelizer slots export",
+        "FMAT,2",
+        "METRIC,TZ",
+        "G90",
+    ]
+    for idx, diam in enumerate(sorted_diams, start=1):
+        lines.append(f"T{idx:02d}C{diam:.3f}")
+    lines.extend(["%", "G05"])
+    for idx, diam in enumerate(sorted_diams, start=1):
+        lines.append(f"T{idx:02d}")
+        for slot in by_tool[diam]:
+            lines.append(f"G00X{slot.x1_mm:.4f}Y{slot.y1_mm:.4f}")
+            lines.append("M15")
+            lines.append(f"G01X{slot.x2_mm:.4f}Y{slot.y2_mm:.4f}")
+            lines.append("M16")
+    lines.extend(["M17", "T00", "M30"])
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return dest
+
+
 def write_fiducials_excellon(
     fiducials: Sequence[tuple[float, float]],
     output_path: Path | str,
@@ -1022,4 +1404,4 @@ def write_fiducials_excellon(
         DrillHole(x_mm=float(fx), y_mm=float(fy), diameter_mm=diameter_mm)
         for fx, fy in fiducials
     ]
-    return write_panel_excellon(holes, (), output_path)
+    return write_panel_excellon(holes, output_path)

@@ -33,6 +33,8 @@ MAX_IMAGE_DIM_PX = 1024
 class _RenderKey:
     path: Path | None
     drill_path: Path | None
+    drill_name: str
+    drill_counts: tuple[int, int]
     ref_origin_x_mm: float
     ref_origin_y_mm: float
     ref_width_mm: float
@@ -40,6 +42,7 @@ class _RenderKey:
     layer_color: str
     mirror_x: bool
     negative: bool
+    rotation_deg: int
     width_px: int
     height_px: int
 
@@ -232,35 +235,44 @@ class CellRenderer:
         layer_color: QColor = COPPER_COLOR,
         mirror_x: bool = False,
         negative: bool = False,
+        rotation_deg: int = 0,
         max_px: int = MAX_IMAGE_DIM_PX,
     ) -> QImage:
         """Вернуть QImage ячейки в единой опорной рамке с учётом цвета слоя и сверловки."""
         if source is None and drill is None:
             raise ValueError("не заданы ни Gerber, ни Excellon для отрисовки")
 
+        rot = rotation_deg % 360
+        if rot not in (0, 90, 180, 270):
+            raise ValueError(f"угол поворота должен быть кратен 90° (получено {rotation_deg}°)")
+
         anchor = source if source is not None else drill
         assert anchor is not None
         rox = anchor.origin_x_mm if ref_origin_x_mm is None else ref_origin_x_mm
         roy = anchor.origin_y_mm if ref_origin_y_mm is None else ref_origin_y_mm
-        eff_w = max(anchor.width_mm if ref_width_mm is None else ref_width_mm, 1e-3)
-        eff_h = max(anchor.height_mm if ref_height_mm is None else ref_height_mm, 1e-3)
+        raw_w = max(anchor.width_mm if ref_width_mm is None else ref_width_mm, 1e-3)
+        raw_h = max(anchor.height_mm if ref_height_mm is None else ref_height_mm, 1e-3)
+        out_w, out_h = (raw_h, raw_w) if rot in (90, 270) else (raw_w, raw_h)
         use_negative = negative if source is not None else False
 
-        scale = min(max_px / eff_w, max_px / eff_h)
-        width_px = max(16, round(eff_w * scale))
-        height_px = max(16, round(eff_h * scale))
+        scale = min(max_px / out_w, max_px / out_h)
+        width_px = max(16, round(out_w * scale))
+        height_px = max(16, round(out_h * scale))
 
         color_key = layer_color.name()
         key = _RenderKey(
             path=source.path if source is not None else None,
             drill_path=drill.path if drill is not None else None,
+            drill_name=drill.name if drill is not None else "",
+            drill_counts=(len(drill.holes), len(drill.slots)) if drill is not None else (0, 0),
             ref_origin_x_mm=round(rox, 5),
             ref_origin_y_mm=round(roy, 5),
-            ref_width_mm=round(eff_w, 5),
-            ref_height_mm=round(eff_h, 5),
+            ref_width_mm=round(raw_w, 5),
+            ref_height_mm=round(raw_h, 5),
             layer_color=color_key,
             mirror_x=mirror_x,
             negative=use_negative,
+            rotation_deg=rot,
             width_px=width_px,
             height_px=height_px,
         )
@@ -275,15 +287,24 @@ class CellRenderer:
         painter = QPainter(image)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        sx = width_px / eff_w
-        sy = height_px / eff_h
+        sx = width_px / out_w
+        sy = height_px / out_h
         transform = QTransform()
         # Переход из Gerber (Y вверх) в координаты изображения (Y вниз).
         transform.translate(0.0, float(height_px))
         transform.scale(sx, -sy)
         if mirror_x:
-            transform.translate(eff_w, 0.0)
+            transform.translate(out_w, 0.0)
             transform.scale(-1.0, 1.0)
+        if rot == 90:
+            transform.translate(0.0, raw_w)
+            transform.rotate(-90.0)
+        elif rot == 180:
+            transform.translate(raw_w, raw_h)
+            transform.rotate(180.0)
+        elif rot == 270:
+            transform.translate(raw_h, 0.0)
+            transform.rotate(90.0)
         painter.setTransform(transform)
 
         if source is not None:

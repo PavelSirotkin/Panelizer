@@ -27,10 +27,12 @@ from panelizer.gerber_io import (
     load_gerber_source,
     merge_drill_sources,
     mirror_object_x,
+    rotate_object_cw,
     transform_cell_drill,
     transform_cell_objects,
     write_fiducials_excellon,
     write_panel_excellon,
+    write_panel_slots_excellon,
 )
 from panelizer.layers import LayerId
 from panelizer.model import CellPlacement, CellState, PanelModel
@@ -386,6 +388,82 @@ class TestTransforms:
         assert m_dark.y1 == pytest.approx(56.0)
         assert out[2].polarity_dark is True
 
+    def test_rotate_line_arc_region_and_apertures_cw(self) -> None:
+        line = go.Line(1.0, 2.0, 4.0, 6.0, ap.RectangleAperture(2.0, 0.5, unit=MM), unit=MM)
+        r90 = rotate_object_cw(line, width_mm=10.0, height_mm=8.0, angle_deg=90)[0]
+        assert isinstance(r90, go.Line)
+        assert (r90.x1, r90.y1) == pytest.approx((2.0, 9.0))
+        assert (r90.x2, r90.y2) == pytest.approx((6.0, 6.0))
+        assert isinstance(r90.aperture, ap.RectangleAperture)
+        assert (r90.aperture.w, r90.aperture.h) == pytest.approx((0.5, 2.0))
+
+        # 4 последовательных поворота на 90° возвращают объект в исходное положение
+        cur: list[go.GerberObject] = [line]
+        w, h = 10.0, 8.0
+        for _ in range(4):
+            cur = rotate_object_cw(cur[0], width_mm=w, height_mm=h, angle_deg=90)
+            w, h = h, w
+        back = cur[0]
+        assert (back.x1, back.y1, back.x2, back.y2) == pytest.approx((1.0, 2.0, 4.0, 6.0))
+        assert (back.aperture.w, back.aperture.h) == pytest.approx((2.0, 0.5))
+
+        arc = go.Arc(
+            x1=2.0, y1=1.0, x2=5.0, y2=4.0, cx=3.0, cy=0.0, clockwise=False,
+            aperture=ap.ObroundAperture(1.2, 0.6, unit=MM), unit=MM,
+        )
+        a90 = rotate_object_cw(arc, width_mm=10.0, height_mm=8.0, angle_deg=90)[0]
+        assert isinstance(a90, go.Arc)
+        assert (a90.x1, a90.y1) == pytest.approx((1.0, 8.0))
+        assert (a90.x2, a90.y2) == pytest.approx((4.0, 5.0))
+        assert (a90.cx, a90.cy) == pytest.approx((0.0, -3.0))
+        assert a90.clockwise is False
+        assert (a90.aperture.w, a90.aperture.h) == pytest.approx((0.6, 1.2))
+
+        reg = go.Region(
+            outline=[(1.0, 0.0), (5.0, 0.0), (3.0, 2.0)],
+            arc_centers=[(False, (3.0, 0.0)), None, (None, (None, None))],
+            polarity_dark=True,
+            unit=MM,
+        )
+        reg180 = rotate_object_cw(reg, width_mm=10.0, height_mm=8.0, angle_deg=180)[0]
+        assert isinstance(reg180, go.Region)
+        assert reg180.outline[:3] == pytest.approx([(9.0, 8.0), (5.0, 8.0), (7.0, 6.0)])
+        assert reg180.arc_centers[0] is not None
+        assert reg180.arc_centers[0][0] is False
+        assert reg180.arc_centers[0][1] == pytest.approx((7.0, 8.0))
+        assert reg180.arc_centers[1] is None
+
+        poly = ap.PolygonAperture(diameter=2.0, n_vertices=5, rotation=0.4, unit=MM)
+        p_flash = go.Flash(x=2.0, y=3.0, aperture=poly, polarity_dark=True, unit=MM)
+        p270 = rotate_object_cw(p_flash, width_mm=10.0, height_mm=8.0, angle_deg=270)[0]
+        assert (p270.x, p270.y) == pytest.approx((5.0, 2.0))
+        assert p270.aperture.rotation == pytest.approx(
+            (0.4 - math.radians(270)) % (2.0 * math.pi)
+        )
+
+    def test_rotate_macro_flash_swaps_bbox(self) -> None:
+        src = load_gerber_source(
+            SAMPLES / "Altium" / "HLDI_G431RxT6_CH334R_EXT_Ldrw_Copper_Signal_Top.gbr"
+        )
+        macro_flashes = [
+            obj
+            for obj in src.gerber.objects
+            if isinstance(obj, go.Flash) and isinstance(obj.aperture, ap.ApertureMacroInstance)
+        ]
+        assert macro_flashes
+        flash = macro_flashes[0]
+        out = rotate_object_cw(flash, width_mm=src.width_mm, height_mm=src.height_mm, angle_deg=90)
+        bb1 = GerberFile(objects=[flash], import_settings=None).bounding_box(unit=MM)
+        bb2 = GerberFile(objects=out, import_settings=None).bounding_box(unit=MM)
+        assert bb1 is not None and bb2 is not None
+        assert (bb2[1][0] - bb2[0][0]) == pytest.approx(bb1[1][1] - bb1[0][1], abs=1e-3)
+        assert (bb2[1][1] - bb2[0][1]) == pytest.approx(bb1[1][0] - bb1[0][0], abs=1e-3)
+
+    def test_rotate_invalid_angle_rejected(self) -> None:
+        line = go.Line(0.0, 0.0, 1.0, 1.0, ap.CircleAperture(0.2, unit=MM), unit=MM)
+        with pytest.raises(ValueError, match="90"):
+            rotate_object_cw(line, width_mm=1.0, height_mm=1.0, angle_deg=45)
+
 
 class TestFiducialsAndExcellon:
     def test_detect_file_kind_for_all_samples(self) -> None:
@@ -450,6 +528,9 @@ class TestFiducialsAndExcellon:
             drill,
             ref_origin_x_mm=10.0,
             ref_origin_y_mm=20.0,
+            ref_width_mm=5.0,
+            ref_height_mm=5.0,
+            rotation_deg=0,
             offset_x_mm=100.0,
             offset_y_mm=50.0,
         )
@@ -458,7 +539,23 @@ class TestFiducialsAndExcellon:
         assert slots[0].x1_mm == pytest.approx(101.0)
         assert slots[0].x2_mm == pytest.approx(104.0)
 
-    def test_write_fiducials_and_bundle_excellon(self, tmp_path: Path) -> None:
+        h90, s90 = transform_cell_drill(
+            drill,
+            ref_origin_x_mm=10.0,
+            ref_origin_y_mm=20.0,
+            ref_width_mm=5.0,
+            ref_height_mm=6.0,
+            rotation_deg=90,
+            offset_x_mm=100.0,
+            offset_y_mm=50.0,
+        )
+        # local hole (2, 3) -> 90 CW: (3, 5-2) = (3, 3) -> +(100, 50)
+        assert (h90[0].x_mm, h90[0].y_mm) == pytest.approx((103.0, 53.0))
+        # local slot (1, 2)-(4, 2) -> (2, 4)-(2, 1) -> +(100, 50)
+        assert (s90[0].x1_mm, s90[0].y1_mm) == pytest.approx((102.0, 54.0))
+        assert (s90[0].x2_mm, s90[0].y2_mm) == pytest.approx((102.0, 51.0))
+
+    def test_write_fiducials_and_separate_excellon_files(self, tmp_path: Path) -> None:
         pts = [(0.25, 0.25), (49.75, 0.25), (0.25, 29.75), (49.75, 29.75)]
         drl_path = tmp_path / "fids.drl"
         write_fiducials_excellon(pts, drl_path)
@@ -467,17 +564,32 @@ class TestFiducialsAndExcellon:
         for obj in ex.objects:
             assert float(obj.tool.diameter) == pytest.approx(FIDUCIAL_DIAMETER_MM, abs=1e-4)
 
-        merged_drl = tmp_path / "merged.drl"
+        holes_drl = tmp_path / "holes.drl"
         write_panel_excellon(
             [DrillHole(1.0, 2.0, 0.8), DrillHole(3.0, 4.0, 0.5)],
-            [DrillSlot(10.0, 10.0, 14.0, 10.0, 1.0)],
-            merged_drl,
+            holes_drl,
         )
-        text = merged_drl.read_text(encoding="utf-8")
-        assert "T01C0.500" in text
-        assert "T02C0.800" in text
-        assert "T03C1.000" in text
-        assert "G85" in text
+        holes_text = holes_drl.read_text(encoding="utf-8")
+        assert "T01C0.500" in holes_text
+        assert "T02C0.800" in holes_text
+        assert "G85" not in holes_text
+
+        slots_drl = tmp_path / "slots.drl"
+        write_panel_slots_excellon(
+            [DrillSlot(10.0, 10.0, 14.0, 10.0, 1.0)],
+            slots_drl,
+        )
+        slots_text = slots_drl.read_text(encoding="utf-8")
+        assert "T01C1.000" in slots_text
+        assert "G00X10.0000Y10.0000" in slots_text
+        assert "M15" in slots_text
+        assert "G01X14.0000Y10.0000" in slots_text
+        assert "M16" in slots_text
+        assert "M17" in slots_text
+        assert "G85" not in slots_text
+        ex_slots = ExcellonFile.open(str(slots_drl))
+        assert len(ex_slots.objects) == 1
+        assert isinstance(ex_slots.objects[0], go.Line)
 
     def test_panel_fiducials_and_drill_gate(self, tmp_path: Path) -> None:
         model = PanelModel(rows=1, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)

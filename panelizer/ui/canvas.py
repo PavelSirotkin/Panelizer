@@ -263,7 +263,7 @@ class PanelCanvas(QWidget):
             painter.restore()
 
     def _paint_hint(self, painter: QPainter) -> None:
-        text = "ЛКМ: выбор / сдвиг  ·  ПКМ: разбить  ·  Колесо: зум"
+        text = "ЛКМ: выбор / сдвиг  ·  ПКМ: поворот / разбить  ·  Колесо: зум"
         font = QFont(self.font())
         font.setPointSize(max(7, font.pointSize() - 1))
         painter.setFont(font)
@@ -353,17 +353,20 @@ class PanelCanvas(QWidget):
                     drill=cell.drill,
                     ref_origin_x_mm=cell.origin_x_mm,
                     ref_origin_y_mm=cell.origin_y_mm,
-                    ref_width_mm=cell.effective_width_mm,
-                    ref_height_mm=cell.effective_height_mm,
+                    ref_width_mm=cell.raw_width_mm,
+                    ref_height_mm=cell.raw_height_mm,
                     layer_color=QColor(meta.color_hex),
                     mirror_x=settings.mirror_x,
                     negative=settings.negative,
+                    rotation_deg=cell.rotation_deg,
                 )
                 painter.drawImage(content_rect, image)
 
             flags: list[str] = []
             if cell.drill is not None:
                 flags.append("СВ")
+            if cell.rotation_deg != 0:
+                flags.append(f"{cell.rotation_deg}°")
             if settings.negative and layer_src is not None:
                 flags.append("НЕГ")
             if settings.mirror_x:
@@ -475,6 +478,12 @@ class PanelCanvas(QWidget):
             return
 
         menu = QMenu(self)
+        rot_cw = None
+        rot_ccw = None
+        if not self.model.cell_at_id(hit).is_empty:
+            rot_cw = menu.addAction("Повернуть 90° ↻")
+            rot_ccw = menu.addAction("Повернуть 90° ↺")
+            menu.addSeparator()
         split_h = menu.addAction("Разбить: верх / низ")
         split_v = menu.addAction("Разбить: лево | право")
         _, _, path = parse_cell_id(hit)
@@ -486,7 +495,11 @@ class PanelCanvas(QWidget):
         chosen = menu.exec(event.globalPos())
         if chosen is None:
             return
-        if chosen is split_h:
+        if rot_cw is not None and chosen is rot_cw:
+            self.model.rotate_cell(hit, 90)
+        elif rot_ccw is not None and chosen is rot_ccw:
+            self.model.rotate_cell(hit, -90)
+        elif chosen is split_h:
             self.model.split_cell(hit, "horizontal")
         elif chosen is split_v:
             self.model.split_cell(hit, "vertical")

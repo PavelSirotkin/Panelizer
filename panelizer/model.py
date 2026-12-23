@@ -23,6 +23,7 @@ from .gerber_io import (
     merge_drill_sources,
     transform_cell_drill,
     write_panel_excellon,
+    write_panel_slots_excellon,
 )
 from .layers import ALL_LAYERS, LAYER_META, ImportTarget, LayerId, detect_import_target
 
@@ -105,6 +106,7 @@ class CellState:
 
     layers: dict[LayerId, GerberSource] = field(default_factory=dict)
     drill: DrillSource | None = None
+    rotation_deg: int = 0
 
     @property
     def is_empty(self) -> bool:
@@ -157,14 +159,26 @@ class CellState:
         return bounds[1] if bounds is not None else 0.0
 
     @property
-    def effective_width_mm(self) -> float:
+    def raw_width_mm(self) -> float:
         bounds = self.unified_bounds_mm()
         return (bounds[2] - bounds[0]) if bounds is not None else 0.0
 
     @property
-    def effective_height_mm(self) -> float:
+    def raw_height_mm(self) -> float:
         bounds = self.unified_bounds_mm()
         return (bounds[3] - bounds[1]) if bounds is not None else 0.0
+
+    @property
+    def effective_width_mm(self) -> float:
+        if self.rotation_deg % 180 == 90:
+            return self.raw_height_mm
+        return self.raw_width_mm
+
+    @property
+    def effective_height_mm(self) -> float:
+        if self.rotation_deg % 180 == 90:
+            return self.raw_width_mm
+        return self.raw_height_mm
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,8 +582,8 @@ class PanelModel:
 
     def __init__(
         self,
-        rows: int = 2,
-        cols: int = 2,
+        rows: int = 1,
+        cols: int = 1,
         gap_x_mm: float = 2.0,
         gap_y_mm: float = 2.0,
     ) -> None:
@@ -899,6 +913,30 @@ class PanelModel:
             assignments.append((raw_path, target))
         return self.assign_files_to_selected(assignments)
 
+    def rotate_cell(self, cid: CellId, delta_deg: int = 90) -> int:
+        """Повернуть содержимое занятой ячейки по часовой стрелке на шаг, кратный 90°."""
+        if delta_deg % 90 != 0:
+            raise ValueError(f"шаг поворота должен быть кратен 90° (получено {delta_deg}°)")
+        row, col, path = self._check_leaf_id(cid)
+        canon = make_cell_id(row, col, path)
+        cell = self.cells.get(canon)
+        if cell is None or cell.is_empty:
+            return 0
+        cell.rotation_deg = (cell.rotation_deg + delta_deg) % 360
+        return cell.rotation_deg
+
+    def rotate_selected(self, delta_deg: int = 90) -> int:
+        """Повернуть все занятые выбранные ячейки; вернуть количество повёрнутых."""
+        if delta_deg % 90 != 0:
+            raise ValueError(f"шаг поворота должен быть кратен 90° (получено {delta_deg}°)")
+        count = 0
+        for cid in self.selected:
+            cell = self.cells.get(cid)
+            if cell is not None and not cell.is_empty:
+                cell.rotation_deg = (cell.rotation_deg + delta_deg) % 360
+                count += 1
+        return count
+
     def clear_selected(self) -> int:
         """Удалить все слои и сверловку у всех выбранных ячеек."""
         cleared = 0
@@ -1050,6 +1088,9 @@ class PanelModel:
                 cell.drill,
                 ref_origin_x_mm=cell.origin_x_mm,
                 ref_origin_y_mm=cell.origin_y_mm,
+                ref_width_mm=cell.raw_width_mm,
+                ref_height_mm=cell.raw_height_mm,
+                rotation_deg=cell.rotation_deg,
                 offset_x_mm=pl.content_x_mm,
                 offset_y_mm=pl.content_y_mm,
             )
@@ -1113,9 +1154,13 @@ class PanelModel:
             written.append(out_gbr)
 
         holes, slots = self.collect_panel_drill(layout)
-        if holes or slots:
+        if holes:
             out_drl = folder / f"{stem}.drl"
-            write_panel_excellon(holes, slots, out_drl)
+            write_panel_excellon(holes, out_drl)
             written.append(out_drl)
+        if slots:
+            out_slots = folder / f"{stem}_slots.drl"
+            write_panel_slots_excellon(slots, out_slots)
+            written.append(out_slots)
 
         return written

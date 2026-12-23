@@ -101,7 +101,8 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.model = PanelModel(rows=2, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
+        self.model = PanelModel(rows=1, cols=1, gap_x_mm=2.0, gap_y_mm=2.0)
+        self.model.set_selected(0, 0, True)
         self._last_dir: Path = Path.cwd()
         self._hover_id: CellId | None = None
         self.layer_radios: dict[LayerId, QRadioButton] = {}
@@ -177,6 +178,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence.StandardKey.SelectAll, self, self._select_all)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._clear_selection)
         QShortcut(QKeySequence.StandardKey.Delete, self, self._clear_selected)
+        QShortcut(QKeySequence(Qt.Key.Key_R), self, self._rotate_selected)
 
         self._sync_layer_controls()
         self._refresh_status()
@@ -268,18 +270,22 @@ class MainWindow(QMainWindow):
         self.clear_btn.setObjectName("dangerButton")
         self.select_all_btn = QPushButton("Выбрать все", card)
         self.deselect_btn = QPushButton("Снять выбор", card)
+        self.rotate_btn = QPushButton("Повернуть 90°", card)
+        self.rotate_btn.setToolTip("Повернуть выбранные ячейки на 90° по часовой (R)")
         self.fit_btn = QPushButton("Вписать", card)
         self.fit_btn.setToolTip("Вписать всю сетку в рабочее поле")
 
         grid.addWidget(self.load_btn, 0, 0)
         grid.addWidget(self.clear_btn, 0, 1)
+        grid.addWidget(self.rotate_btn, 0, 2)
         grid.addWidget(self.select_all_btn, 1, 0)
         grid.addWidget(self.deselect_btn, 1, 1)
-        grid.addWidget(self.fit_btn, 0, 2, 2, 1)
+        grid.addWidget(self.fit_btn, 1, 2)
         card_layout.addLayout(grid)
 
         self.load_btn.clicked.connect(self._on_load_file)
         self.clear_btn.clicked.connect(self._clear_selected)
+        self.rotate_btn.clicked.connect(self._rotate_selected)
         self.select_all_btn.clicked.connect(self._select_all)
         self.deselect_btn.clicked.connect(self._clear_selection)
         self.fit_btn.clicked.connect(self.canvas.fit_view)
@@ -325,8 +331,9 @@ class MainWindow(QMainWindow):
 
         self.drill_cb = QCheckBox("Сверловка", card)
         self.drill_cb.setToolTip(
-            "Сохранить единый верхний Excellon-файл (<имя>.drl) "
-            "со сверловкой всех ячеек (и автореперами, если они включены)"
+            "Сохранить единый верхний Excellon-файл отверстий (<имя>.drl, "
+            "с автореперами при включении) и отдельный файл слотов (<имя>_slots.drl) "
+            "при наличии пазов"
         )
         self.drill_cb.toggled.connect(self.model.set_export_drill)
 
@@ -411,6 +418,11 @@ class MainWindow(QMainWindow):
         self.model.clear_selected()
         self.canvas.fit_view()
         self._refresh_status()
+
+    def _rotate_selected(self) -> None:
+        if self.model.rotate_selected(90) > 0:
+            self.canvas.fit_view()
+            self._refresh_status()
 
     def _on_load_file(self) -> None:
         if not self.model.selected:
@@ -607,6 +619,8 @@ class MainWindow(QMainWindow):
             if cell.drill.slots:
                 drill_info += f", {len(cell.drill.slots)} паз."
             parts.append(drill_info)
+        if cell.rotation_deg != 0:
+            parts.append(f"↻ {cell.rotation_deg}°")
         self._set_hover_text(
             f"Ячейка [{label}]: {' · '.join(parts)} "
             f"({cell.effective_width_mm:.2f} × {cell.effective_height_mm:.2f} мм)"

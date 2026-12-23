@@ -24,6 +24,7 @@ from panelizer.model import DEFAULT_EMPTY_CELL_MM, CellState, PanelModel
 ROOT = Path(__file__).resolve().parent.parent
 MULTI = ROOT / "samples" / "Multi"
 ALIS_PC = Path(r"d:\My\Temp\Python\ALIS\PC")
+EXCELLON_TO_GCODE = Path(r"D:\My\Temp\Python\ExcellonToG-Code")
 
 
 def _make_source(
@@ -244,8 +245,33 @@ class TestLayoutAndSplitting:
         assert min(line.x1, line.x2) == pytest.approx(32.0, abs=0.01)
         assert max(line.x1, line.x2) == pytest.approx(42.0, abs=0.01)
 
+    def test_cell_rotation_swaps_dimensions_and_rotates_all(self) -> None:
+        model = PanelModel()
+        assert model.rows == 1 and model.cols == 1
+        top = _make_source("top.gbr", 30.0, 10.0, ox=5.0, oy=2.0)
+        model.cells[(0, 0)] = CellState(layers={LayerId.COPPER_TOP: top})
+        assert model.rotate_cell((0, 0), 90) == 90
+        cell = model.cell_at(0, 0)
+        assert (cell.raw_width_mm, cell.raw_height_mm) == pytest.approx((30.0, 10.0))
+        assert (cell.effective_width_mm, cell.effective_height_mm) == pytest.approx((10.0, 30.0))
+        assert model.rotate_cell((0, 0), 90) == 180
+        assert (cell.effective_width_mm, cell.effective_height_mm) == pytest.approx((30.0, 10.0))
+        assert model.rotate_cell((0, 0), -90) == 90
+        assert model.rotate_cell((0, 0), 270) == 0
+
+    def test_bundle_without_slots_does_not_create_slots_file(self, tmp_path: Path) -> None:
+        model = PanelModel(rows=1, cols=1)
+        model.set_export_drill(True)
+        model.set_selected(0, 0, True)
+        model.load_files_to_selected(sorted(p for p in MULTI.glob("Motor_driver*") if p.is_file()))
+        written = model.export_bundle(tmp_path / "no_slots")
+        names = {p.name for p in written}
+        assert "no_slots.drl" in names
+        assert "no_slots_slots.drl" not in names
+        assert not (tmp_path / "no_slots_slots.drl").exists()
+
     def test_multi_samples_bundle_exact_alis_alignment(self, tmp_path: Path) -> None:
-        """Сквозная проверка 3 реальных плат из samples/Multi (с разбиением и реперами)."""
+        """Сквозная проверка 3 реальных плат из samples/Multi (поворот, слоты, реперы)."""
         model = PanelModel(rows=1, cols=2, gap_x_mm=2.0, gap_y_mm=2.0)
         model.set_auto_fiducials(True)
         model.set_export_drill(True)
@@ -253,18 +279,21 @@ class TestLayoutAndSplitting:
         def group(prefix: str) -> list[Path]:
             return sorted(p for p in MULTI.glob(f"{prefix}*") if p.is_file())
 
-        # Слева — HLDI, справа (разбито верх/низ) — Carriage и Motor_driver
+        # Слева — HLDI (со слотами, поворот 90°), справа (разбито верх/низ) — Carriage (180°) и Motor_driver (270°)
         model.set_selected(0, 0, True)
         model.load_files_to_selected(group("HLDI"))
+        model.rotate_cell((0, 0), 90)
         model.clear_selection()
 
         top_id, bot_id = model.split_cell((0, 1), "horizontal")
         model.set_selected_id(top_id, True)
         model.load_files_to_selected(group("Carriage"))
+        model.rotate_cell(top_id, 180)
         model.clear_selection()
 
         model.set_selected_id(bot_id, True)
         model.load_files_to_selected(group("Motor_driver"))
+        model.rotate_cell(bot_id, 270)
         model.clear_selection()
 
         assert model.populated_layers() == {
@@ -276,10 +305,10 @@ class TestLayoutAndSplitting:
 
         written = model.export_bundle(tmp_path / "multi_panel")
         gbr_files = sorted(p for p in written if p.suffix == ".gbr")
-        drl_files = [p for p in written if p.suffix == ".drl"]
+        drl_files = sorted(p for p in written if p.suffix == ".drl")
         assert len(gbr_files) == 4
-        assert len(drl_files) == 1
-        assert drl_files[0].name == "multi_panel.drl"
+        assert [p.name for p in drl_files] == ["multi_panel.drl", "multi_panel_slots.drl"]
+        holes_path, slots_path = drl_files
 
         layout = model.compute_export_layout()
         # Все 4 выходных слоя имеют ИДЕНТИЧНЫЙ габарит W x H!
@@ -291,7 +320,6 @@ class TestLayoutAndSplitting:
             assert (bb[1][0] - bb[0][0]) == pytest.approx(layout.panel_width_mm, abs=0.01)
             assert (bb[1][1] - bb[0][1]) == pytest.approx(layout.panel_height_mm, abs=0.01)
 
-        ex = ExcellonFile.open(str(drl_files[0]))
         expected_hole_count = sum(
             len(cell.drill.holes)
             for cell in model.cells.values()
@@ -302,13 +330,26 @@ class TestLayoutAndSplitting:
             for cell in model.cells.values()
             if cell.drill is not None
         )
-        assert len(ex.objects) == expected_hole_count + expected_slot_count
+        assert expected_slot_count == 3
 
-        # Проверяем, что 4 угловых репера в .drl имеют Ø 0.5 мм и совпадают с углами панели
+        # Круглые отверстия — без G85 и со всеми 4 реперами
+        holes_text = holes_path.read_text(encoding="utf-8")
+        assert "G85" not in holes_text
+        ex_holes = ExcellonFile.open(str(holes_path))
+        assert len(ex_holes.objects) == expected_hole_count
+
+        # Слоты — отдельный файл G00/M15/G01/M16 без реперов и без G85
+        slots_text = slots_path.read_text(encoding="utf-8")
+        assert "G85" not in slots_text
+        assert "M15" in slots_text and "M16" in slots_text
+        ex_slots = ExcellonFile.open(str(slots_path))
+        assert len(ex_slots.objects) == expected_slot_count
+
+        # Проверяем, что 4 угловых репера в .drl совпадают с углами панели
         r = FIDUCIAL_DIAMETER_MM / 2.0
         hole_pts = {
             (round(float(o.x), 3), round(float(o.y), 3))
-            for o in ex.objects
+            for o in ex_holes.objects
             if hasattr(o, "x") and hasattr(o, "y")
         }
         for fx, fy in (
@@ -318,6 +359,42 @@ class TestLayoutAndSplitting:
             (layout.panel_width_mm - r, layout.panel_height_mm - r),
         ):
             assert (round(fx, 3), round(fy, 3)) in hole_pts
+
+        # Совместимость с ExcellonToG-Code (отдельные парсеры отверстий и слотов)
+        if EXCELLON_TO_GCODE.exists():
+            if str(EXCELLON_TO_GCODE) not in sys.path:
+                sys.path.insert(0, str(EXCELLON_TO_GCODE))
+            from core.parser import (
+                detect_coordinate_format,
+                detect_zero_suppression,
+                parse_excellon_file,
+                parse_slot_file,
+            )
+
+            h_fmt = detect_coordinate_format(str(holes_path))
+            h_zm = detect_zero_suppression(str(holes_path))
+            parsed_holes = parse_excellon_file(str(holes_path), coord_format=h_fmt, zero_mode=h_zm)
+            assert h_fmt == "Exp"
+            assert sum(len(d["holes"]) for d in parsed_holes.values()) == expected_hole_count
+
+            s_fmt = detect_coordinate_format(str(slots_path))
+            s_zm = detect_zero_suppression(str(slots_path))
+            parsed_slots = parse_slot_file(str(slots_path), coord_format=s_fmt, zero_mode=s_zm)
+            assert s_fmt == "Exp"
+            got_slots = [s for d in parsed_slots.values() for s in d["slots"]]
+            assert len(got_slots) == expected_slot_count
+
+            # Сверяем координаты слотов с эталонным расчётом transform_cell_drill
+            _, exp_slots = model.collect_panel_drill(layout)
+            exp_segs = {
+                tuple(sorted(((round(s.x1_mm, 3), round(s.y1_mm, 3)), (round(s.x2_mm, 3), round(s.y2_mm, 3)))))
+                for s in exp_slots
+            }
+            got_segs = {
+                tuple(sorted(((round(p1[0], 3), round(p1[1], 3)), (round(p2[0], 3), round(p2[1], 3)))))
+                for p1, p2 in got_slots
+            }
+            assert got_segs == exp_segs
 
         if ALIS_PC.exists():
             if str(ALIS_PC) not in sys.path:
@@ -342,10 +419,18 @@ class TestLayoutAndSplitting:
                 assert modes.mirrored is exp_mir, f"{gbr.name}: {modes}"
                 assert modes.invert is exp_neg, f"{gbr.name}: {modes}"
 
-                cands = load_excellon(drl_files[0], board_bbox=res.bbox)
-                assert cands.unambiguous is True
-                cand = cands.suggestion()
-                assert cand is not None
-                assert cand.fits_board is True
-                assert len(cand.drill.holes) == expected_hole_count
-                assert len(cand.drill.slots) == expected_slot_count
+                cands_h = load_excellon(holes_path, board_bbox=res.bbox)
+                assert cands_h.unambiguous is True
+                cand_h = cands_h.suggestion()
+                assert cand_h is not None
+                assert cand_h.fits_board is True
+                assert len(cand_h.drill.holes) == expected_hole_count
+                assert len(cand_h.drill.slots) == 0
+
+                cands_s = load_excellon(slots_path, board_bbox=res.bbox)
+                assert cands_s.unambiguous is True
+                cand_s = cands_s.suggestion()
+                assert cand_s is not None
+                assert cand_s.fits_board is True
+                assert len(cand_s.drill.holes) == 0
+                assert len(cand_s.drill.slots) == expected_slot_count
