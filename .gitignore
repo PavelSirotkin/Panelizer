@@ -12,3 +12,4 @@ dist-nuitka/
 .venv/
 _build_flavor.py
 Output/
+release.ps1
