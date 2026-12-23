@@ -144,9 +144,7 @@ def manifest(argv: Sequence[str], output: Path | None = None) -> int:
     if not exe.is_file():
         print(f"ОШИБКА: нет {exe} — сначала выполните python build.py")
         return 1
-    notes = argv[1] if len(argv) > 1 and argv[1].strip() else ""
-    if not notes and (HERE / "RELEASE.md").is_file():
-        notes = (HERE / "RELEASE.md").read_text(encoding="utf-8").strip()
+    notes = argv[1].strip() if len(argv) > 1 else ""
     write_manifest(notes, output=out)
     assets = release_assets(output=out)
     missing = [path for path in assets if not path.is_file()]
