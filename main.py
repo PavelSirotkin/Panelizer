@@ -7,6 +7,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
+from panelizer.ui.app_update import AppUpdater, built_exe
 from panelizer.ui.main_window import MainWindow
 from panelizer.ui.theme import apply_theme
 from version import VERSION
@@ -36,6 +37,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     window.show()
+    exe = built_exe()
+    _updater: AppUpdater | None = None
+    if exe is not None:
+        _updater = AppUpdater(
+            window,
+            VERSION,
+            exe,
+            busy=lambda: QApplication.activeModalWidget() is not None,
+        )
+        _updater.start()
     return int(app.exec())
 
 

@@ -36,7 +36,7 @@ from panelizer.layers import (
     detect_import_target,
 )
 from panelizer.model import CellId, PanelModel, format_cell_label, parse_cell_id
-from version import VERSION
+from version import LABEL
 
 from .canvas import PanelCanvas
 from .layer_dialog import LayerImportDialog
@@ -109,7 +109,7 @@ class MainWindow(QMainWindow):
         self.layer_radios: dict[LayerId, QRadioButton] = {}
         self._layer_group = QButtonGroup(self)
 
-        self.setWindowTitle(f"Panelizer {VERSION}")
+        self.setWindowTitle(f"Panelizer {LABEL}")
         icon = _load_app_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)

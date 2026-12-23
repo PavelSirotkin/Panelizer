@@ -10,3 +10,4 @@ dist-nuitka/
 *.onefile-build/
 *.egg-info/
 .venv/
+_build_flavor.py

@@ -11,6 +11,7 @@ dependencies = [
     "PySide6==6.7.3",
     "gerbonara>=1.6.3",
     "Pillow>=10.0",
+    "certifi>=2024.0",
 ]
 
 [project.optional-dependencies]
@@ -64,5 +65,5 @@ files = ["panelizer", "main.py", "version.py", "build.py"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["gerbonara.*", "pytestqt.*", "PIL.*"]
+module = ["gerbonara.*", "pytestqt.*", "PIL.*", "certifi.*"]
 ignore_missing_imports = true
