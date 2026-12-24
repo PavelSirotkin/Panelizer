@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from gerbonara import GerberFile
+from gerbonara import apertures as ap
 from gerbonara import graphic_objects as go
 from gerbonara.utils import MM
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
@@ -20,7 +21,7 @@ from pytestqt.qtbot import QtBot
 
 from panelizer.gerber_io import FIDUCIAL_MARGIN_MM, GerberSource
 from panelizer.layers import ALL_LAYERS, LayerId, detect_import_target
-from panelizer.render import CellRenderer
+from panelizer.render import COPPER_COLOR, CellRenderer
 from panelizer.ui.layer_dialog import LayerImportDialog
 from panelizer.ui.main_window import MainWindow
 from panelizer.ui.theme import apply_theme
@@ -32,7 +33,7 @@ SAMPLE_SMALL = ROOT / "samples" / "DipTrace" / "1 - Верхний.gbr"
 
 
 def test_window_title_version_and_controls(qtbot: QtBot) -> None:
-    assert VERSION == "0.3"
+    assert VERSION == "0.4"
     win = MainWindow()
     qtbot.addWidget(win)
     assert VERSION in win.windowTitle()
@@ -440,6 +441,39 @@ def test_render_arc_region_with_none_sentinel() -> None:
     renderer = CellRenderer()
     assert not renderer.render(src, mirror_x=False, negative=False, max_px=128).isNull()
     assert not renderer.render(src, mirror_x=True, negative=True, max_px=128).isNull()
+
+
+def test_render_hatched_copper_has_no_antialiasing_seams() -> None:
+    # Имитация заливки DipTrace: 40 линий 0.635 мм с шагом 0.6317 мм (перекрытие 3.3 мкм).
+    aperture = ap.CircleAperture(diameter=0.635, unit=MM)
+    lines = [
+        go.Line(
+            x1=1.0,
+            y1=1.0 + i * 0.6317,
+            x2=49.0,
+            y2=1.0 + i * 0.6317,
+            aperture=aperture,
+            polarity_dark=True,
+            unit=MM,
+        )
+        for i in range(40)
+    ]
+    src = GerberSource(
+        path=Path("mem_diptrace_hatch.gbr"),
+        name="mem_diptrace_hatch.gbr",
+        gerber=GerberFile(objects=lines, import_settings=None),
+        width_mm=50.0,
+        height_mm=27.0,
+    )
+    img = CellRenderer().render(src, max_px=512)
+    x0, x1 = int(img.width() * 0.2), int(img.width() * 0.8)
+    y0, y1 = int(img.height() * 0.2), int(img.height() * 0.8)
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            c = img.pixelColor(x, y)
+            assert abs(c.red() - COPPER_COLOR.red()) <= 2
+            assert abs(c.green() - COPPER_COLOR.green()) <= 2
+            assert abs(c.blue() - COPPER_COLOR.blue()) <= 2
 
 
 def test_theme_applies_cleanly_without_font_drift(qtbot: QtBot) -> None:

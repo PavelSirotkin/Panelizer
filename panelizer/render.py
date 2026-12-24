@@ -27,6 +27,9 @@ COPPER_COLOR = QColor("#d9a441")
 DRILL_FILL_COLOR = QColor("#0f141a")
 DRILL_RING_COLOR = QColor("#8fb4d8")
 MAX_IMAGE_DIM_PX = 1024
+# 2× supersampling без сглаживания на внутреннем буфере устраняет полупрозрачные
+# швы на стыках перекрывающихся линий заливки DipTrace (conflation artifacts).
+_SSAA_FACTOR = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,18 +289,20 @@ class CellRenderer:
         if cached is not None:
             return cached
 
-        image = QImage(width_px, height_px, QImage.Format.Format_ARGB32)
+        hi_w = width_px * _SSAA_FACTOR
+        hi_h = height_px * _SSAA_FACTOR
+        hi_image = QImage(hi_w, hi_h, QImage.Format.Format_ARGB32)
         bg = layer_color if use_negative else SUBSTRATE_COLOR
-        image.fill(bg)
+        hi_image.fill(bg)
 
-        painter = QPainter(image)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter = QPainter(hi_image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        sx = width_px / out_w
-        sy = height_px / out_h
+        sx = hi_w / out_w
+        sy = hi_h / out_h
         transform = QTransform()
         # Переход из Gerber (Y вверх) в координаты изображения (Y вниз).
-        transform.translate(0.0, float(height_px))
+        transform.translate(0.0, float(hi_h))
         transform.scale(sx, -sy)
         if mirror_x:
             transform.translate(out_w, 0.0)
@@ -332,6 +337,12 @@ class CellRenderer:
             self._draw_drill(painter, drill, ref_ox=rox, ref_oy=roy)
 
         painter.end()
+        image = hi_image.scaled(
+            width_px,
+            height_px,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
         self._images[key] = image
         return image
 
@@ -343,7 +354,7 @@ class CellRenderer:
         ref_ox: float,
         ref_oy: float,
     ) -> None:
-        ring_pen = QPen(DRILL_RING_COLOR, 1.0)
+        ring_pen = QPen(DRILL_RING_COLOR, float(_SSAA_FACTOR))
         ring_pen.setCosmetic(True)
 
         # Пазы (G85)

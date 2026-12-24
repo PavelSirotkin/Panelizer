@@ -6,7 +6,7 @@ import importlib
 
 __all__ = ["LABEL", "VERSION"]
 
-VERSION = "0.3"
+VERSION = "0.4"
 
 
 def _flavor() -> str:
