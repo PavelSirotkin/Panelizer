@@ -468,7 +468,7 @@ class TestTransforms:
 
 class TestFiducialsAndExcellon:
     def test_detect_file_kind_for_all_samples(self) -> None:
-        assert len(ALL_SAMPLE_FILES) == 7
+        assert len(ALL_SAMPLE_FILES) == 9
         assert len(ALL_DRILL_FILES) == 4
         for p in ALL_DRILL_FILES:
             assert detect_file_kind(p) == "excellon"

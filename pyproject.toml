@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "panelizer"
-version = "0.4"
+version = "0.5"
 description = "Десктоп-приложение для панелизации Gerber-файлов"
 requires-python = ">=3.11"
 dependencies = [
@@ -12,6 +12,8 @@ dependencies = [
     "gerbonara>=1.6.3",
     "Pillow>=10.0",
     "certifi>=2024.0",
+    "shapely>=2.0",
+    "numpy>=2.0,<2.4",
 ]
 
 [project.optional-dependencies]
@@ -65,5 +67,5 @@ files = ["panelizer", "main.py", "version.py", "build.py"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["gerbonara.*", "pytestqt.*", "PIL.*", "certifi.*"]
+module = ["gerbonara.*", "pytestqt.*", "PIL.*", "certifi.*", "shapely.*"]
 ignore_missing_imports = true

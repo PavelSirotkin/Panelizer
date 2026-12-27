@@ -20,6 +20,7 @@ from gerbonara.cam import FileSettings as CamFileSettings
 from gerbonara.rs274x import FileSettings
 from gerbonara.utils import MM, Inch
 
+from .hatch import normalize_gerber_objects
 from .layers import LAYER_META, LayerId
 
 __all__ = [
@@ -1196,21 +1197,23 @@ def transform_cell_objects(
     rotation_deg: int = 0,
     offset_x_mm: float,
     offset_y_mm: float,
+    objects: Sequence[Any] | None = None,
 ) -> list[Any]:
     """Подготовить объекты одного слоя ячейки в единой опорной рамке панели."""
     angle = _normalize_rotation(rotation_deg)
     shift_x = source.origin_x_mm - ref_origin_x_mm
     shift_y = source.origin_y_mm - ref_origin_y_mm
 
-    objects: list[Any] = []
-    for obj in source.gerber.objects:
+    src_objects = source.gerber.objects if objects is None else objects
+    out_objects: list[Any] = []
+    for obj in src_objects:
         copied = _to_mm(obj)
         if shift_x != 0.0 or shift_y != 0.0:
             copied.offset(shift_x, shift_y, unit=MM)
-        objects.append(copied)
+        out_objects.append(copied)
 
     if negative:
-        for obj in objects:
+        for obj in out_objects:
             obj.polarity_dark = not bool(obj.polarity_dark)
 
         background = go.Region.from_rectangle(
@@ -1221,19 +1224,19 @@ def transform_cell_objects(
             unit=MM,
         )
         background.polarity_dark = True
-        objects.insert(0, background)
+        out_objects.insert(0, background)
 
     if angle != 0:
         rotated: list[Any] = []
-        for obj in objects:
+        for obj in out_objects:
             rotated.extend(rotate_object_cw(obj, ref_width_mm, ref_height_mm, angle))
-        objects = rotated
+        out_objects = rotated
 
     if offset_x_mm != 0.0 or offset_y_mm != 0.0:
-        for obj in objects:
+        for obj in out_objects:
             obj.offset(offset_x_mm, offset_y_mm, unit=MM)
 
-    return objects
+    return out_objects
 
 
 def _inject_x2_header(raw_text: str, layer_id: LayerId, *, negative: bool) -> str:
@@ -1267,14 +1270,24 @@ def export_panel_gerber(
     panel_width_mm: float = 0.0,
     fiducials: Sequence[tuple[float, float]] = (),
     fiducial_diameter_mm: float = FIDUCIAL_DIAMETER_MM,
+    normalize_hatch: bool = False,
 ) -> GerberFile:
     """Собрать плоский RS-274X Gerber для одного слоя панели с X2-атрибутами."""
     all_objects: list[Any] = []
+    normalized_cache: dict[int, list[Any]] = {}
     for placement in placements:
         cell = placement.cell
         source = cell.layer(layer_id)
         if source is None:
             continue
+        source_objs: Sequence[Any] | None = None
+        if normalize_hatch:
+            cache_key = id(source)
+            cached = normalized_cache.get(cache_key)
+            if cached is None:
+                cached, _ = normalize_gerber_objects(source.gerber.objects)
+                normalized_cache[cache_key] = cached
+            source_objs = cached
         all_objects.extend(
             transform_cell_objects(
                 source,
@@ -1286,6 +1299,7 @@ def export_panel_gerber(
                 rotation_deg=cell.rotation_deg,
                 offset_x_mm=placement.content_x_mm,
                 offset_y_mm=placement.content_y_mm,
+                objects=source_objs,
             )
         )
 

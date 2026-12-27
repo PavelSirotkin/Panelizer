@@ -608,6 +608,7 @@ class PanelModel:
         self.auto_fiducials: bool = False
         self.export_drill: bool = False
         self.export_profile: bool = False
+        self.normalize_hatch: bool = True
 
     def all_leaf_ids(self) -> list[CellId]:
         leaves: list[CellId] = []
@@ -645,6 +646,9 @@ class PanelModel:
             return
         st.negative = bool(negative)
         st.mirror_x = bool(mirror_x)
+
+    def set_normalize_hatch(self, enabled: bool) -> None:
+        self.normalize_hatch = bool(enabled)
 
     @property
     def has_drill(self) -> bool:
@@ -1139,6 +1143,7 @@ class PanelModel:
             mirror_x=st.mirror_x,
             panel_width_mm=layout.panel_width_mm,
             fiducials=layout.fiducials,
+            normalize_hatch=self.normalize_hatch,
         )
 
     def export_bundle(self, base_path: Path | str) -> list[Path]:
@@ -1168,6 +1173,7 @@ class PanelModel:
                 mirror_x=st.mirror_x,
                 panel_width_mm=layout.panel_width_mm,
                 fiducials=layout.fiducials,
+                normalize_hatch=self.normalize_hatch,
             )
             written.append(out_gbr)
 

@@ -33,7 +33,7 @@ SAMPLE_SMALL = ROOT / "samples" / "DipTrace" / "1 - Верхний.gbr"
 
 
 def test_window_title_version_and_controls(qtbot: QtBot) -> None:
-    assert VERSION == "0.4"
+    assert VERSION == "0.5"
     win = MainWindow()
     qtbot.addWidget(win)
     assert VERSION in win.windowTitle()
@@ -44,6 +44,15 @@ def test_window_title_version_and_controls(qtbot: QtBot) -> None:
     assert win.model.selected == {(0, 0)}
     assert hasattr(win, "rotate_btn")
     assert hasattr(win, "profile_cb")
+    assert hasattr(win, "normalize_hatch_cb")
+    assert win.normalize_hatch_cb.isChecked() is True
+    assert win.model.normalize_hatch is True
+    win.normalize_hatch_cb.setChecked(False)
+    assert win.model.normalize_hatch is False
+    win.normalize_hatch_cb.setChecked(True)
+    assert win.model.normalize_hatch is True
+    if QApplication.platformName() != "offscreen":
+        assert win.minimumSizeHint().width() <= 1280
     assert len(win.layer_radios) == 7
     assert not hasattr(win, "neg_margin_spin")
     assert not hasattr(win, "apply_btn")

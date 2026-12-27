@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QDoubleSpinBox,
@@ -319,9 +320,10 @@ class MainWindow(QMainWindow):
         self.export_btn.setMinimumWidth(190)
         self.export_btn.clicked.connect(self._on_export_panel)
 
-        opts_row = QHBoxLayout()
-        opts_row.setContentsMargins(0, 0, 0, 0)
-        opts_row.setSpacing(12)
+        opts_grid = QGridLayout()
+        opts_grid.setContentsMargins(0, 0, 0, 0)
+        opts_grid.setHorizontalSpacing(12)
+        opts_grid.setVerticalSpacing(4)
 
         self.fiducials_cb = QCheckBox("Автореперы (Ø 0.5 мм)", card)
         self.fiducials_cb.setToolTip(
@@ -346,12 +348,21 @@ class MainWindow(QMainWindow):
         )
         self.profile_cb.toggled.connect(self._on_profile_export_changed)
 
-        opts_row.addWidget(self.fiducials_cb)
-        opts_row.addWidget(self.drill_cb)
-        opts_row.addWidget(self.profile_cb)
+        self.normalize_hatch_cb = QCheckBox("Оптимизировать заливки", card)
+        self.normalize_hatch_cb.setChecked(self.model.normalize_hatch)
+        self.normalize_hatch_cb.setToolTip(
+            "Сводить штрихованные заливки (DipTrace и аналоги) в компактные полигоны "
+            "G36/G37 при экспорте (кроме слоя «Контур»)"
+        )
+        self.normalize_hatch_cb.toggled.connect(self.model.set_normalize_hatch)
+
+        opts_grid.addWidget(self.fiducials_cb, 0, 0)
+        opts_grid.addWidget(self.drill_cb, 0, 1)
+        opts_grid.addWidget(self.profile_cb, 1, 0)
+        opts_grid.addWidget(self.normalize_hatch_cb, 1, 1)
 
         card_layout.addWidget(self.export_btn)
-        card_layout.addLayout(opts_row)
+        card_layout.addLayout(opts_grid)
         return card
 
     def _on_layer_selected(self, layer_id: LayerId, checked: bool) -> None:
@@ -595,11 +606,18 @@ class MainWindow(QMainWindow):
 
     def export_panel_to_file(self, base_path: Path) -> bool:
         """Сохранить весь загруженный комплект слоёв (и один .drl при включении)."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        cursor_active = True
         try:
             written = self.model.export_bundle(base_path)
         except (GerberLoadError, ValueError, OSError) as exc:
+            QApplication.restoreOverrideCursor()
+            cursor_active = False
             QMessageBox.critical(self, "Ошибка сохранения панели", str(exc))
             return False
+        finally:
+            if cursor_active:
+                QApplication.restoreOverrideCursor()
 
         layout = self.model.compute_export_layout()
         size_part = f"{layout.panel_width_mm:.2f} × {layout.panel_height_mm:.2f} мм"
